@@ -4,7 +4,7 @@ PYTHON    ?= python3
 LAB_IMAGE ?= deb-sec-audit-vuln-lab
 
 .DEFAULT_GOAL := help
-.PHONY: help install lint fmt test lab-build demo clean
+.PHONY: help install lint fmt test lab-build demo distro-test clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "} {printf "  %-10s %s\n", $$1, $$2}'
@@ -29,6 +29,9 @@ lab-build: ## Build the intentionally vulnerable Docker test lab
 demo: lab-build ## Run the vulnerable lab: scan, drift, SARIF and remediation into ./lab-out
 	mkdir -p lab-out
 	docker run --rm -e HOST_UID=$$(id -u) -e HOST_GID=$$(id -g) -v "$(CURDIR)/lab-out:/out" $(LAB_IMAGE)
+
+distro-test: ## Scan real distros in Docker (DISTRO=rocky-9 to pick one)
+	$(PYTHON) examples/distro_matrix.py $(if $(DISTRO),--only $(DISTRO),)
 
 clean: ## Remove build, cache and lab artefacts (fixed relative paths only)
 	rm -rf build dist src/deb_sec_audit.egg-info .pytest_cache .ruff_cache lab-out

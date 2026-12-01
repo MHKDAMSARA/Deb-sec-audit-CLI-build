@@ -77,6 +77,81 @@ jobs:
           deb-sec-audit scan --offline --json > offline.json
           deb-sec-audit cache-stats
 
+  cross-platform:
+    name: ${{ matrix.os }} / Python 3.12 (CLI runs everywhere)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Unit tests (pytest -v)
+        run: python -m pytest -v
+
+      - name: Smoke test (default shell)
+        run: |
+          deb-sec-audit --version
+          deb-sec-audit scan
+          deb-sec-audit scan --json
+          deb-sec-audit diff examples/vuln-lab/baseline.json examples/vuln-lab/baseline.json
+          deb-sec-audit cache-stats
+
+      - name: Smoke test (Windows cmd)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          deb-sec-audit --version || exit /b 1
+          deb-sec-audit scan > NUL || exit /b 1
+          deb-sec-audit scan --sarif-out results.sarif || exit /b 1
+          deb-sec-audit diff examples\vuln-lab\baseline.json examples\vuln-lab\baseline.json || exit /b 1
+
+      - name: Smoke test (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          deb-sec-audit --version; if ($LASTEXITCODE -ne 0) { exit 1 }
+          deb-sec-audit scan | Out-Null; if ($LASTEXITCODE -ne 0) { exit 1 }
+          $report = deb-sec-audit scan --json | ConvertFrom-Json
+          if ($report.supported -ne $false) { exit 1 }
+
+  distros:
+    name: Real distro (${{ matrix.distro }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - debian-12
+          - ubuntu-24.04
+          - rocky-9
+          - alma-9
+          - rhel-ubi-9
+          - opensuse-leap-15.6
+          - alpine-3.21
+          - fedora-41
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build into the distro image and run an online OSV scan inside it
+        timeout-minutes: 30
+        run: make PYTHON=python distro-test DISTRO=${{ matrix.distro }}
+
   vuln-lab:
     name: Vulnerable lab (Docker, make demo)
     runs-on: ubuntu-24.04

@@ -1,0 +1,30 @@
+# deb-sec-audit installed into any Linux base image (used by examples/distro_matrix.py).
+#
+#   docker build -f examples/Dockerfile.distro --build-arg BASE=rockylinux/rockylinux:9 \
+#       -t deb-sec-audit-distro:rocky-9 .
+#   docker run --rm deb-sec-audit-distro:rocky-9 scan --json --no-sshd-t
+#
+# uv installs a pinned, self-contained CPython, so the same recipe works on glibc
+# (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, Fedora) and musl (Alpine) images
+# without touching the distribution's own package manager.
+
+ARG UV_VERSION=0.13.10
+ARG BASE=debian:12
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+FROM ${BASE}
+ARG PYTHON_VERSION=3.12
+ENV UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_LINK_MODE=copy \
+    UV_NO_CACHE=1 \
+    UV_COMPILE_BYTECODE=1
+
+COPY --from=uv /uv /usr/local/bin/uv
+COPY pyproject.toml README.md LICENSE /src/
+COPY src /src/src
+RUN uv venv --python "${PYTHON_VERSION}" /opt/venv \
+ && uv pip install --python /opt/venv/bin/python /src \
+ && ln -s /opt/venv/bin/deb-sec-audit /usr/local/bin/deb-sec-audit \
+ && deb-sec-audit --version
+
+ENTRYPOINT ["deb-sec-audit"]

@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from deb_sec_audit._utils import CommandRunner, run_command
+from deb_sec_audit.platforms import EXPECTED_MAC, FAMILY_DEBIAN, UPDATE_MECHANISM
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -27,6 +28,7 @@ SKIP = "SKIP"
 
 DEFAULT_PROC = Path("/proc")
 DEFAULT_SYS = Path("/sys")
+DEFAULT_ETC = Path("/etc")
 DEFAULT_SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 DEFAULT_APT_DIR = Path("/etc/apt")
 DEFAULT_UNATTENDED_BIN = Path("/usr/bin/unattended-upgrade")
@@ -551,7 +553,8 @@ def _ssh_value_ok(key: str, value: str) -> bool:
 
 
 def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
-    """Firewall is considered active if ``ufw`` is active or nftables has a hooked chain."""
+    """A host firewall is active: ``ufw`` active, ``firewalld`` running, or an nftables
+    ruleset with an input/prerouting hook."""
     evidence: list[str] = []
 
     ufw = runner(["ufw", "status"])
@@ -563,6 +566,14 @@ def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
     elif ufw is not None:
         evidence.append("ufw: unreadable (needs root?)")
 
+    firewalld = runner(["firewall-cmd", "--state"])
+    if firewalld is not None:
+        state = (firewalld.stdout.strip() or firewalld.stderr.strip()).splitlines()
+        state_text = state[0] if state else "unknown"
+        if firewalld.ok and state_text == "running":
+            return _fw_result(PASS, "firewalld: running", "/etc/firewalld/firewalld.conf")
+        evidence.append(f"firewalld: {state_text}")
+
     nft = runner(["nft", "list", "ruleset"])
     if nft is not None and nft.ok:
         if re.search(r"\bhook\s+(input|prerouting)\b", nft.stdout):
@@ -571,8 +582,13 @@ def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
     elif nft is not None:
         evidence.append("nftables: unreadable (needs root?)")
 
-    location = "/etc/ufw/ufw.conf" if ufw is not None else "/etc/nftables.conf"
-    if ufw is None and nft is None:
+    if ufw is not None:
+        location = "/etc/ufw/ufw.conf"
+    elif firewalld is not None:
+        location = "/etc/firewalld/firewalld.conf"
+    else:
+        location = "/etc/nftables.conf"
+    if ufw is None and firewalld is None and nft is None:
         return _fw_result(SKIP, None, "")
     if all("unreadable" in e for e in evidence):
         return _fw_result(SKIP, "; ".join(evidence), location)
@@ -583,13 +599,14 @@ def _fw_result(status: str, actual: str | None, location: str) -> CheckResult:
     return CheckResult(
         control_id="firewall.active",
         category="firewall",
-        title="Host firewall active (ufw or nftables)",
+        title="Host firewall active (ufw, firewalld or nftables)",
         expected="active",
         actual=actual,
         status=status,
-        remediation="ufw default deny incoming && ufw allow OpenSSH && ufw enable",
+        remediation="Debian/Ubuntu: 'ufw default deny incoming && ufw allow OpenSSH "
+        "&& ufw enable'; RHEL/SUSE: 'systemctl enable --now firewalld'",
         severity="HIGH",
-        evidence=actual or "neither ufw nor nft is installed",
+        evidence=actual or "none of ufw, firewalld or nft is installed",
         location=location,
     )
 
@@ -600,9 +617,22 @@ def _fw_result(status: str, actual: str | None, location: str) -> CheckResult:
 
 SUID_SCAN_DIRS: tuple[str, ...] = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
 
-#: Binaries that legitimately carry SUID/SGID bits on stock Debian/Ubuntu.
+#: Binaries that legitimately carry SUID/SGID bits on stock Debian/Ubuntu, RHEL-family,
+#: SUSE and Alpine installations.
 SUID_ALLOWLIST: frozenset[str] = frozenset(
     {
+        "bbsuid",
+        "doas",
+        "grub2-set-bootflag",
+        "lockdev",
+        "mount.ecryptfs_private",
+        "newrole",
+        "pam_timestamp_check",
+        "postdrop",
+        "postqueue",
+        "unix2_chkpwd",
+        "userhelper",
+        "usernetctl",
         "at",
         "bsd-write",
         "chage",
@@ -874,6 +904,178 @@ def check_apparmor(
 
 
 # --------------------------------------------------------------------------------------
+# SELinux and MAC selection
+# --------------------------------------------------------------------------------------
+
+LSM_PATH = Path("kernel/security/lsm")
+SELINUXFS_PATH = Path("fs/selinux")
+
+
+def active_lsms(sys_root: Path = DEFAULT_SYS) -> list[str] | None:
+    """Active Linux security modules (``/sys/kernel/security/lsm``); ``None`` if unreadable."""
+    text = _read_text(sys_root / LSM_PATH)
+    return None if text is None else [t for t in text.strip().split(",") if t]
+
+
+def _selinux_config(path: Path) -> tuple[str, int] | None:
+    text = _read_text(path)
+    if text is None:
+        return None
+    found: tuple[str, int] | None = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if line.startswith("SELINUX="):
+            found = (line.split("=", 1)[1].strip().strip("\"'").lower(), lineno)
+    return found
+
+
+def check_selinux(sys_root: Path = DEFAULT_SYS, etc_root: Path = DEFAULT_ETC) -> list[CheckResult]:
+    """SELinux is enabled, enforcing now, and configured to enforce after reboot."""
+    selinuxfs = sys_root / SELINUXFS_PATH
+    config_path = etc_root / "selinux" / "config"
+    enable_fix = "Install selinux-policy-targeted and set SELINUX=enforcing in /etc/selinux/config"
+
+    def result(
+        control_id: str,
+        title: str,
+        expected: str,
+        actual: str | None,
+        status: str,
+        evidence: str,
+        location: str,
+        line: int = 0,
+        severity: str = "HIGH",
+    ) -> CheckResult:
+        return CheckResult(
+            control_id=control_id,
+            category="selinux",
+            title=title,
+            expected=expected,
+            actual=actual,
+            status=status,
+            remediation=enable_fix if control_id != "selinux.enforcing" else "setenforce 1",
+            severity=severity,
+            evidence=evidence,
+            location=location,
+            line=line,
+        )
+
+    if not (sys_root / "fs").is_dir():
+        reason = f"{_posix(sys_root / 'fs')} not available (no sysfs)"
+        return [
+            result("selinux.enabled", "SELinux enabled", "enabled", None, SKIP, reason, ""),
+            result("selinux.enforcing", "SELinux enforcing", "1", None, SKIP, reason, ""),
+            result(
+                "selinux.config",
+                "SELinux enforcing at boot",
+                "SELINUX=enforcing",
+                None,
+                SKIP,
+                reason,
+                "",
+                severity="MEDIUM",
+            ),
+        ]
+
+    enforce_raw = _read_text(selinuxfs / "enforce")
+    enforce_path = _posix(selinuxfs / "enforce")
+    checks = [
+        result(
+            "selinux.enabled",
+            "SELinux enabled",
+            "enabled",
+            "enabled" if enforce_raw is not None else "disabled (selinuxfs not mounted)",
+            PASS if enforce_raw is not None else FAIL,
+            _posix(selinuxfs) if enforce_raw is not None else f"{_posix(selinuxfs)} not mounted",
+            enforce_path,
+        )
+    ]
+    if enforce_raw is None:
+        checks.append(
+            result(
+                "selinux.enforcing",
+                "SELinux enforcing",
+                "1",
+                "SELinux not enabled",
+                FAIL,
+                "SELinux is disabled, so nothing is enforced",
+                enforce_path,
+            )
+        )
+    else:
+        mode = enforce_raw.strip()
+        checks.append(
+            result(
+                "selinux.enforcing",
+                "SELinux enforcing",
+                "1",
+                mode if mode == "1" else f"{mode} (permissive)",
+                PASS if mode == "1" else FAIL,
+                enforce_path,
+                enforce_path,
+                1,
+            )
+        )
+    config = _selinux_config(config_path)
+    checks.append(
+        result(
+            "selinux.config",
+            "SELinux enforcing at boot",
+            "SELINUX=enforcing",
+            "missing" if config is None else f"SELINUX={config[0]}",
+            PASS if config is not None and config[0] == "enforcing" else FAIL,
+            f"{_posix(config_path)}:{config[1]}" if config else f"{_posix(config_path)} missing",
+            _posix(config_path),
+            config[1] if config else 0,
+            severity="MEDIUM",
+        )
+    )
+    return checks
+
+
+def check_mac(
+    sys_root: Path = DEFAULT_SYS,
+    etc_root: Path = DEFAULT_ETC,
+    runner: CommandRunner | None = run_command,
+    family: str = FAMILY_DEBIAN,
+) -> list[CheckResult]:
+    """Audit the mandatory access control LSM in use.
+
+    The active LSM list decides (SELinux wins over AppArmor). If neither is active
+    or the list is unreadable, the family default is audited (AppArmor on Debian,
+    Ubuntu and SUSE; SELinux on RHEL-family, Azure Linux and openEuler), so a host
+    whose MAC is switched off fails the check for the module it should run. Families
+    without a default MAC get a single ``mac.lsm`` control.
+    """
+    lsms = active_lsms(sys_root)
+    if lsms is not None:
+        if "selinux" in lsms:
+            return check_selinux(sys_root, etc_root)
+        if "apparmor" in lsms:
+            return check_apparmor(sys_root, runner)
+    expected = EXPECTED_MAC.get(family)
+    if expected == "selinux":
+        return check_selinux(sys_root, etc_root)
+    if expected == "apparmor":
+        return check_apparmor(sys_root, runner)
+    lsm_path = _posix(sys_root / LSM_PATH)
+    return [
+        CheckResult(
+            control_id="mac.lsm",
+            category="mac",
+            title="A mandatory access control LSM (AppArmor or SELinux) is active",
+            expected="apparmor or selinux",
+            actual=None if lsms is None else ",".join(lsms) or "none",
+            status=SKIP if lsms is None else FAIL,
+            remediation="Enable AppArmor or SELinux for this distribution",
+            severity="MEDIUM",
+            evidence=f"{lsm_path} unreadable" if lsms is None else lsm_path,
+            location=lsm_path,
+        )
+    ]
+
+
+# --------------------------------------------------------------------------------------
 # Unattended security upgrades (APT)
 # --------------------------------------------------------------------------------------
 
@@ -1109,6 +1311,184 @@ def check_unattended_upgrades(
 
 
 # --------------------------------------------------------------------------------------
+# Automatic security updates: dnf, zypper and per-family dispatch
+# --------------------------------------------------------------------------------------
+
+DNF_TIMERS: tuple[str, ...] = (
+    "dnf-automatic-install.timer",
+    "dnf-automatic.timer",
+    "dnf5-automatic.timer",
+)
+_TRUTHY = frozenset({"yes", "true", "1", "on"})
+
+
+def _ini_value(path: Path, section: str, key: str) -> tuple[str, int] | None:
+    """Last ``key = value`` inside ``[section]`` of an INI file, with its line number."""
+    text = _read_text(path)
+    if text is None:
+        return None
+    current = ""
+    found: tuple[str, int] | None = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip().lower()
+        elif current == section and "=" in line:
+            name, _, value = line.partition("=")
+            if name.strip().lower() == key:
+                found = (value.strip(), lineno)
+    return found
+
+
+def _timer_enabled(runner: CommandRunner, timer: str) -> bool | None:
+    result = runner(["systemctl", "is-enabled", timer])
+    if result is None:
+        return None
+    return result.stdout.strip() == "enabled"
+
+
+def check_dnf_automatic(
+    etc_root: Path = DEFAULT_ETC, runner: CommandRunner = run_command
+) -> CheckResult:
+    """dnf-automatic installs updates: ``dnf-automatic-install.timer`` enabled, or a
+    dnf(5)-automatic timer enabled with ``[commands] apply_updates = yes``."""
+    configs = [
+        etc_root / "dnf" / "automatic.conf",
+        etc_root / "dnf" / "dnf5-plugins" / "automatic.conf",
+    ]
+    apply_value: str | None = None
+    location, line = _posix(configs[0]), 0
+    for config in configs:  # the dnf5 drop-in overrides the dnf4 file
+        found = _ini_value(config, "commands", "apply_updates")
+        if found is not None:
+            apply_value, location, line = found[0], _posix(config), found[1]
+    where = f"{location}:{line}" if line else ""
+    remediation = (
+        "dnf install dnf-automatic; set 'apply_updates = yes' in /etc/dnf/automatic.conf; "
+        "systemctl enable --now dnf-automatic.timer"
+    )
+    enabled: list[str] = []
+    for timer in DNF_TIMERS:
+        state = _timer_enabled(runner, timer)
+        if state is None:
+            return CheckResult(
+                control_id="dnf.automatic-updates",
+                category="patching",
+                title="dnf-automatic installs security updates",
+                expected="timer enabled + apply_updates = yes",
+                actual=None,
+                status=SKIP,
+                remediation=remediation,
+                severity="HIGH",
+                evidence="systemctl unavailable: timer state unknown",
+                location=location,
+                line=line,
+            )
+        if state:
+            enabled.append(timer)
+    applies = apply_value is not None and apply_value.lower() in _TRUTHY
+    ok = "dnf-automatic-install.timer" in enabled or (bool(enabled) and applies)
+    actual = (", ".join(enabled) + " enabled") if enabled else "no dnf-automatic timer enabled"
+    actual += (
+        f"; apply_updates={apply_value}" if apply_value is not None else "; apply_updates unset"
+    )
+    return CheckResult(
+        control_id="dnf.automatic-updates",
+        category="patching",
+        title="dnf-automatic installs security updates",
+        expected="timer enabled + apply_updates = yes",
+        actual=actual,
+        status=PASS if ok else FAIL,
+        remediation=remediation,
+        severity="HIGH",
+        evidence=f"systemctl is-enabled {', '.join(DNF_TIMERS)}"
+        + (f"; apply_updates set at {where}" if where else ""),
+        location=location,
+        line=line,
+    )
+
+
+def _sysconfig_value(path: Path, key: str) -> tuple[str, int] | None:
+    text = _read_text(path)
+    if text is None:
+        return None
+    found: tuple[str, int] | None = None
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        line = raw.strip()
+        if line.startswith(f"{key}="):
+            found = (line.split("=", 1)[1].strip().strip("\"'"), lineno)
+    return found
+
+
+def check_zypper_automatic(
+    etc_root: Path = DEFAULT_ETC, runner: CommandRunner = run_command
+) -> CheckResult:
+    """SUSE: YaST automatic online update (AOU) cron job or ``transactional-update.timer``."""
+    aou_path = etc_root / "sysconfig" / "automatic_online_update"
+    aou = _sysconfig_value(aou_path, "AOU_ENABLE_CRONJOB")
+    timer = _timer_enabled(runner, "transactional-update.timer")
+    aou_on = aou is not None and aou[0].lower() == "true"
+    if aou_on or timer:
+        status = PASS
+    elif timer is None and aou is None:
+        status = SKIP
+    else:
+        status = FAIL
+    parts = [f"AOU_ENABLE_CRONJOB={aou[0]}" if aou else "AOU not configured"]
+    parts.append(
+        "transactional-update.timer: "
+        + ("unknown (no systemctl)" if timer is None else "enabled" if timer else "not enabled")
+    )
+    return CheckResult(
+        control_id="zypper.automatic-updates",
+        category="patching",
+        title="Automatic security updates enabled (YaST AOU or transactional-update)",
+        expected="enabled",
+        actual="; ".join(parts),
+        status=status,
+        remediation="yast2 online_update_configuration (enable automatic online update), "
+        "or systemctl enable --now transactional-update.timer on transactional systems",
+        severity="HIGH",
+        evidence=f"{_posix(aou_path)}:{aou[1]}" if aou else f"{_posix(aou_path)} missing",
+        location=_posix(aou_path),
+        line=aou[1] if aou else 0,
+    )
+
+
+def check_automatic_updates(
+    family: str = FAMILY_DEBIAN,
+    *,
+    apt_dir: Path = DEFAULT_APT_DIR,
+    etc_root: Path = DEFAULT_ETC,
+    runner: CommandRunner = run_command,
+    unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
+) -> list[CheckResult]:
+    """Dispatch to the family's update mechanism (apt, dnf or zypper)."""
+    mechanism = UPDATE_MECHANISM.get(family, "none")
+    if mechanism == "apt":
+        return check_unattended_upgrades(apt_dir, runner, unattended_bin)
+    if mechanism == "dnf":
+        return [check_dnf_automatic(etc_root, runner)]
+    if mechanism == "zypper":
+        return [check_zypper_automatic(etc_root, runner)]
+    return [
+        CheckResult(
+            control_id="updates.automatic",
+            category="patching",
+            title="Automatic security updates enabled",
+            expected="enabled",
+            actual=None,
+            status=SKIP,
+            remediation="Schedule regular security updates with the distribution's package manager",
+            severity="HIGH",
+            evidence=f"no automatic-update check is defined for the '{family}' family",
+        )
+    ]
+
+
+# --------------------------------------------------------------------------------------
 # Mount hardening
 # --------------------------------------------------------------------------------------
 
@@ -1243,21 +1623,121 @@ def collect_sockets(runner: CommandRunner = run_command) -> list[ListeningSocket
     return parse_ss_output(result.stdout)
 
 
+_TCP_LISTEN = "0A"
+_UDP_UNCONNECTED = "07"
+
+
+def _proc_net_endpoint(token: str) -> tuple[str, int] | None:
+    """Decode a ``/proc/net`` ``HEXADDR:HEXPORT`` pair (addresses are little-endian words)."""
+    host_hex, _, port_hex = token.partition(":")
+    try:
+        raw = bytes.fromhex(host_hex)
+        port = int(port_hex, 16)
+    except ValueError:
+        return None
+    if len(raw) == 4:
+        address: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv4Address(raw[::-1])
+    elif len(raw) == 16:
+        address = ipaddress.IPv6Address(b"".join(raw[i : i + 4][::-1] for i in range(0, 16, 4)))
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+    else:
+        return None
+    return str(address), port
+
+
+def parse_proc_net(text: str, protocol: str) -> list[tuple[str, int, int]]:
+    """Listening endpoints from ``/proc/net/{tcp,tcp6,udp,udp6}`` as ``(address, port, inode)``.
+
+    TCP sockets count when in LISTEN state; UDP sockets when unconnected
+    (state 07 with a zero remote address), matching ``ss -tuln``.
+    """
+    rows: list[tuple[str, int, int]] = []
+    for line in text.splitlines()[1:]:
+        cols = line.split()
+        if len(cols) < 10:
+            continue
+        local, remote, state, inode = cols[1], cols[2], cols[3].upper(), cols[9]
+        if protocol == "tcp" and state != _TCP_LISTEN:
+            continue
+        if protocol == "udp" and (state != _UDP_UNCONNECTED or not remote.endswith(":0000")):
+            continue
+        endpoint = _proc_net_endpoint(local)
+        if endpoint is not None and inode.isdigit():
+            rows.append((endpoint[0], endpoint[1], int(inode)))
+    return rows
+
+
+def socket_owners(proc_root: Path = DEFAULT_PROC) -> dict[int, tuple[str, int]]:
+    """Map socket inodes to ``(command, pid)`` via ``/proc/<pid>/fd`` (best effort)."""
+    owners: dict[int, tuple[str, int]] = {}
+    try:
+        entries = sorted(e for e in os.listdir(proc_root) if e.isdigit())
+    except OSError:
+        return owners
+    for pid in entries:
+        fd_dir = proc_root / pid / "fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        comm = (_read_text(proc_root / pid / "comm") or "").strip()
+        if not comm:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(fd_dir / fd)
+            except OSError:
+                continue
+            match = re.fullmatch(r"socket:\[(\d+)\]", target)
+            if match:
+                owners.setdefault(int(match.group(1)), (comm, int(pid)))
+    return owners
+
+
+def collect_proc_net_sockets(proc_root: Path = DEFAULT_PROC) -> list[ListeningSocket] | None:
+    """Listening sockets straight from ``/proc/net`` when ``ss`` is not installed."""
+    rows: list[tuple[str, str, int, int]] = []
+    readable = False
+    for protocol, names in (("tcp", ("tcp", "tcp6")), ("udp", ("udp", "udp6"))):
+        for name in names:
+            text = _read_text(proc_root / "net" / name)
+            if text is None:
+                continue
+            readable = True
+            rows += [(protocol, a, p, inode) for a, p, inode in parse_proc_net(text, protocol)]
+    if not readable:
+        return None
+    owners = socket_owners(proc_root) if rows else {}
+    sockets = {
+        ListeningSocket(protocol, address, port, *owners.get(inode, (None, None)))
+        for protocol, address, port, inode in rows
+    }
+    return sorted(sockets, key=lambda s: (s.protocol, s.port, s.address, s.process or ""))
+
+
 # --------------------------------------------------------------------------------------
 # systemd sandboxing
 # --------------------------------------------------------------------------------------
 
+#: Debian-style and RHEL/SUSE-style unit names; aliases resolve to one unit via ``Id``.
 NETWORK_SERVICES: tuple[str, ...] = (
     "ssh.service",
+    "sshd.service",
     "nginx.service",
     "apache2.service",
+    "httpd.service",
     "postgresql.service",
     "mysql.service",
+    "mysqld.service",
+    "mariadb.service",
     "docker.service",
     "redis-server.service",
+    "redis.service",
 )
 
 _SYSTEMD_PROPS = (
+    "Id",
     "LoadState",
     "ActiveState",
     "MainPID",
@@ -1278,7 +1758,7 @@ def parse_systemctl_show(unit: str, text: str) -> ServiceSandbox:
     pid_s = props.get("MainPID", "")
     main_pid = int(pid_s) if pid_s.isdigit() and int(pid_s) > 0 else None
     return ServiceSandbox(
-        unit=unit,
+        unit=props.get("Id") or unit,  # canonical name: sshd.service -> ssh.service on Debian
         load_state=props.get("LoadState", "unknown"),
         active_state=props.get("ActiveState", "unknown"),
         main_pid=main_pid,
@@ -1293,8 +1773,12 @@ def parse_systemctl_show(unit: str, text: str) -> ServiceSandbox:
 def collect_services(
     runner: CommandRunner = run_command, units: Sequence[str] = NETWORK_SERVICES
 ) -> list[ServiceSandbox] | None:
-    """Return active units' sandbox settings; ``None`` if systemd is unavailable."""
-    services: list[ServiceSandbox] = []
+    """Return active units' sandbox settings; ``None`` if systemd is unavailable.
+
+    Aliases (``sshd.service`` -> ``ssh.service``) are reported once, under the
+    unit's canonical ``Id``.
+    """
+    services: dict[str, ServiceSandbox] = {}
     probe_ok = False
     for unit in units:
         result = runner(["systemctl", "show", unit, "--property=" + ",".join(_SYSTEMD_PROPS)])
@@ -1305,10 +1789,10 @@ def collect_services(
         probe_ok = True
         svc = parse_systemctl_show(unit, result.stdout)
         if svc.load_state == "loaded" and svc.active:
-            services.append(svc)
+            services.setdefault(svc.unit, svc)
     if not probe_ok:
         return None
-    return sorted(services, key=lambda s: s.unit)
+    return [services[name] for name in sorted(services)]
 
 
 def check_services(services: Sequence[ServiceSandbox]) -> list[CheckResult]:
@@ -1354,14 +1838,20 @@ def run_hardening_audit(
     *,
     proc_root: Path = DEFAULT_PROC,
     sys_root: Path = DEFAULT_SYS,
+    etc_root: Path = DEFAULT_ETC,
     sshd_config: Path = DEFAULT_SSHD_CONFIG,
     apt_dir: Path = DEFAULT_APT_DIR,
     unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
     suid_dirs: Sequence[str | Path] = SUID_SCAN_DIRS,
     runner: CommandRunner = run_command,
     use_sshd_t: bool = True,
+    family: str = FAMILY_DEBIAN,
 ) -> HardeningReport:
-    """Run every hardening check; never raises on missing files or binaries."""
+    """Run every hardening check for a distribution ``family``.
+
+    Never raises on missing files or binaries. ``family`` selects the MAC module
+    expected by default and the automatic-update mechanism (see :mod:`platforms`).
+    """
     report = HardeningReport()
     report.checks.extend(check_sysctl(proc_root))
 
@@ -1383,11 +1873,19 @@ def run_hardening_audit(
     report.checks.append(suid_check)
     report.unexpected_suid = unexpected
 
-    report.checks.extend(check_apparmor(sys_root, runner))
-    report.checks.extend(check_unattended_upgrades(apt_dir, runner, unattended_bin))
+    report.checks.extend(check_mac(sys_root, etc_root, runner, family))
+    report.checks.extend(
+        check_automatic_updates(
+            family, apt_dir=apt_dir, etc_root=etc_root, runner=runner, unattended_bin=unattended_bin
+        )
+    )
     report.checks.extend(check_mounts(proc_root))
 
     sockets = collect_sockets(runner)
+    if sockets is None:
+        sockets = collect_proc_net_sockets(proc_root)
+        if sockets is not None:
+            report.notes.append("ss unavailable: listening sockets read from /proc/net")
     if sockets is None:
         report.notes.append("ss unavailable: listening sockets not collected")
     else:

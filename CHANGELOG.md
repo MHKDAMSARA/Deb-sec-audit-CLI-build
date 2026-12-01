@@ -4,6 +4,59 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-01
+
+### Added
+
+- **Multi-distro Linux support.** A new `platforms` module maps `/etc/os-release` to a
+  distro family, package manager, expected MAC module, update mechanism and verified
+  OSV ecosystems. Covered: Debian, Ubuntu, RHEL (`baseos` + `appstream`), Rocky Linux,
+  AlmaLinux, SLES (product + Basesystem + Server Applications modules), openSUSE Leap and
+  Tumbleweed, Alpine, Azure Linux / CBL-Mariner, Mageia, openEuler LTS, Wolfi and
+  Chainguard. Fedora, CentOS Stream, Oracle Linux, Amazon Linux and Arch get every
+  hardening check, with the CVE scan skipped and an explanatory note.
+- **RPM inventory.** `rpm -qa` with the source RPM name and `[epoch:]version-release`;
+  all installed versions of one name, such as kernels, are kept.
+- **APK inventory.** `/lib/apk/db/installed`, using the origin package.
+- **Multi-ecosystem scans.** Each distro's ecosystems are queried and the results
+  unioned.
+- **SELinux controls:** `selinux.enabled`, `selinux.enforcing` and `selinux.config`.
+  The MAC check follows the kernel's active LSM list, falling back to the family
+  default, and distros without a MAC get `mac.lsm`.
+- **firewalld detection** (`firewall-cmd --state`).
+- **Automatic-update checks per family:** `dnf.automatic-updates` (dnf4/dnf5 timers plus
+  `apply_updates`) and `zypper.automatic-updates` (YaST AOU or transactional-update).
+- **`/proc/net` socket fallback** for systems without `ss` (such as minimal Alpine and
+  RHEL images), with `/proc/<pid>/fd` owner lookup.
+- **RHEL/SUSE service names:** `sshd`, `httpd`, `mariadb`, `mysqld` and `redis`. Unit
+  aliases are merged by `Id`, and the correlator maps RPM package names to these units.
+- **Remediation:** a dnf-automatic section, and the SSH reload unit (`ssh` or `sshd`) is
+  detected at runtime.
+- **Runs on Windows and macOS.** The CLI works in cmd, PowerShell, Windows Terminal and
+  macOS/Linux terminals. On non-Linux hosts `scan` explains how to audit a Linux machine
+  or WSL; `diff` and the cache commands work everywhere.
+- **Safe output on Windows.** Output is UTF-8 safe for pipes, redirection and `NUL`, and
+  the OSV cache goes in the per-OS user cache directory.
+- **Start-up banner** with block letters and the author line
+  `by Kemal Damsara <kemaldamsara2001@gmail.com>`. It shows only in interactive
+  terminals, falls back to a compact header on narrow terminals, and can be turned off
+  with `--no-banner` / `DEB_SEC_AUDIT_NO_BANNER=1`. `--version` and `--help` show the
+  author too.
+- **Real-distro test matrix:** `examples/Dockerfile.distro`, `examples/distro_matrix.py`
+  and `make distro-test`, covering Debian 12, Ubuntu 24.04, Rocky 9, AlmaLinux 9,
+  RHEL UBI 9, openSUSE Leap 15.6, Alpine 3.21 and Fedora 41.
+- **CI:** jobs for Windows and macOS (pytest plus cmd/PowerShell smoke tests) and the
+  distro matrix.
+
+### Changed
+
+- `scan_packages` accepts one or several ecosystems. `CVEScanResult` gains
+  `ecosystems`.
+- Snapshots record `distro` and `family` in their host metadata (ignored by `diff`).
+- SARIF package results point at the distro's package database, and include the
+  version in the identity when one name is installed in several versions.
+- Package metadata and LICENSE now name Kemal Damsara as the author.
+
 ## [0.2.0] - 2026-12-01
 
 ### Added

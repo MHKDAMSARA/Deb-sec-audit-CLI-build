@@ -1,11 +1,19 @@
 """Distro-aware CVE scanner backed by the OSV.dev API and a local SQLite cache.
 
-Debian and Ubuntu publish advisories against **source** packages, so every
-installed binary package is resolved to its canonical source name/version
-(``${source:Package}``/``${source:Version}``) before querying OSV, falling back
-to the binary name/version only when dpkg reports no source. Advisories are then
-attached back to every binary package built from that source, de-duplicated per
-binary package, so distro backports are never missed or double-counted.
+Linux distributions publish OSV advisories against **source** packages, so every
+installed binary package is resolved to its canonical source name and version
+before querying OSV:
+
+* dpkg (Debian, Ubuntu): ``${source:Package}`` / ``${source:Version}``;
+* rpm (RHEL, Rocky, AlmaLinux, SUSE, openSUSE, Azure Linux, Mageia, openEuler):
+  the ``SOURCERPM`` name with the package's ``[epoch:]version-release``;
+* apk (Alpine, Wolfi, Chainguard): the ``o:`` origin from the installed database.
+
+The binary name/version is used only when no source is known. A distribution may
+span several OSV ecosystems (RHEL ``baseos`` + ``appstream``, SLES modules);
+results are unioned. Advisories are attached back to every binary package built
+from a source and de-duplicated per binary package, so backports are never missed
+or double-counted.
 """
 
 from __future__ import annotations
@@ -15,6 +23,7 @@ import math
 import os
 import re
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -26,12 +35,15 @@ import httpx
 
 from deb_sec_audit import __version__
 from deb_sec_audit._utils import CommandRunner, run_command
+from deb_sec_audit.platforms import detect_ecosystems
 
 OSV_API = "https://api.osv.dev/v1"
 BATCH_SIZE = 100
 CACHE_TTL_SECONDS = 24 * 60 * 60
 CACHE_SCHEMA_VERSION = 2
 DPKG_FORMAT = "${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\t${Status}\\n"
+RPM_QUERYFORMAT = "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\t%{SOURCERPM}\\n"
+APK_INSTALLED_DB = Path("/lib/apk/db/installed")
 
 SEVERITY_ORDER: dict[str, int] = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
 #: Numeric stand-in for a severity label: the midpoint of its CVSS v3 band.
@@ -171,6 +183,7 @@ class PackageFinding:
 @dataclass
 class CVEScanResult:
     ecosystem: str | None
+    ecosystems: list[str] = field(default_factory=list)
     packages_scanned: int = 0
     findings: list[PackageFinding] = field(default_factory=list)
     cache_hits: int = 0
@@ -200,6 +213,7 @@ class CVEScanResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "ecosystem": self.ecosystem,
+            "ecosystems": list(self.ecosystems),
             "packages_scanned": self.packages_scanned,
             "resolution_counts": dict(self.resolution_counts),
             "vulnerable_packages": len(self.findings),
@@ -245,22 +259,13 @@ def parse_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
 
 
 def detect_ecosystem(os_release: dict[str, str]) -> str | None:
-    """Map os-release fields to an OSV ecosystem string.
+    """Primary OSV ecosystem for an os-release mapping (see :mod:`platforms`).
 
-    ``Ubuntu:22.04:LTS``, ``Ubuntu:24.10``, ``Debian:12``; ``None`` if unsupported.
+    ``Ubuntu:22.04:LTS``, ``Debian:12``, ``Rocky Linux:9``, ``Alpine:v3.21``, ...;
+    ``None`` when OSV publishes no data for the distribution.
     """
-    distro = os_release.get("ID", "").lower()
-    version_id = os_release.get("VERSION_ID", "")
-    if distro == "ubuntu" and re.fullmatch(r"\d{2}\.\d{2}", version_id):
-        is_lts = "LTS" in os_release.get("VERSION", "") or (
-            version_id.endswith(".04") and int(version_id[:2]) % 2 == 0
-        )
-        return f"Ubuntu:{version_id}:LTS" if is_lts else f"Ubuntu:{version_id}"
-    if distro == "debian":
-        major = version_id.split(".", 1)[0]
-        if major.isdigit():
-            return f"Debian:{major}"
-    return None
+    ecosystems = detect_ecosystems(os_release)
+    return ecosystems[0] if ecosystems else None
 
 
 def parse_dpkg_output(text: str) -> list[InstalledPackage]:
@@ -294,11 +299,78 @@ def parse_dpkg_output(text: str) -> list[InstalledPackage]:
     return [packages[k] for k in sorted(packages)]
 
 
-def list_installed_packages(runner: CommandRunner = run_command) -> list[InstalledPackage] | None:
-    result = runner(["dpkg-query", "-W", "-f=" + DPKG_FORMAT])
-    if result is None or not result.ok:
-        return None
-    return parse_dpkg_output(result.stdout)
+def _rpm_evr(epoch: str, version: str, release: str) -> str:
+    """``[epoch:]version-release`` exactly as OSV's RPM ecosystems spell versions."""
+    evr = f"{version}-{release}" if release and release != "(none)" else version
+    return f"{epoch}:{evr}" if epoch.isdigit() and int(epoch) > 0 else evr
+
+
+def source_rpm_name(sourcerpm: str) -> str:
+    """``openssl-3.0.7-25.el9_3.src.rpm`` -> ``openssl``; ``""`` if not a source RPM name."""
+    for suffix in (".src.rpm", ".nosrc.rpm"):
+        if sourcerpm.endswith(suffix):
+            parts = sourcerpm[: -len(suffix)].rsplit("-", 2)
+            return parts[0] if len(parts) == 3 else ""
+    return ""
+
+
+def parse_rpm_output(text: str) -> list[InstalledPackage]:
+    """Parse ``rpm -qa --qf RPM_QUERYFORMAT`` output.
+
+    Versions keep a non-zero epoch (``1:3.0.7-25.el9``): without it every package
+    with an epoch would compare as older than its fixes. Distinct installed
+    versions of one name (e.g. several kernels) are all kept.
+    """
+    packages: dict[tuple[str, str], InstalledPackage] = {}
+    for line in text.splitlines():
+        cols = [c.strip() for c in line.split("\t")]
+        if len(cols) < 6:
+            continue
+        name, epoch, version, release, _arch, sourcerpm = cols[:6]
+        if not name or not version or name == "gpg-pubkey":
+            continue
+        evr = _rpm_evr(epoch, version, release)
+        source = source_rpm_name(sourcerpm)
+        packages[(name, evr)] = InstalledPackage(name, evr, source, evr if source else "")
+    return [packages[k] for k in sorted(packages)]
+
+
+def parse_apk_installed(text: str) -> list[InstalledPackage]:
+    """Parse Alpine's ``/lib/apk/db/installed`` (``P:`` name, ``V:`` version, ``o:`` origin)."""
+    packages: dict[tuple[str, str], InstalledPackage] = {}
+    for block in re.split(r"\n\s*\n", text):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if len(line) > 2 and line[1] == ":":
+                fields.setdefault(line[0], line[2:].strip())
+        name, version = fields.get("P", ""), fields.get("V", "")
+        if not name or not version:
+            continue
+        origin = fields.get("o", "")
+        packages[(name, version)] = InstalledPackage(
+            name, version, origin, version if origin else ""
+        )
+    return [packages[k] for k in sorted(packages)]
+
+
+def list_installed_packages(
+    runner: CommandRunner = run_command,
+    manager: str = "dpkg",
+    apk_db: Path = APK_INSTALLED_DB,
+) -> list[InstalledPackage] | None:
+    """Installed packages from ``dpkg``, ``rpm`` or ``apk``; ``None`` if unavailable."""
+    if manager == "dpkg":
+        result = runner(["dpkg-query", "-W", "-f=" + DPKG_FORMAT])
+        return parse_dpkg_output(result.stdout) if result is not None and result.ok else None
+    if manager == "rpm":
+        result = runner(["rpm", "-qa", "--qf", RPM_QUERYFORMAT])
+        return parse_rpm_output(result.stdout) if result is not None and result.ok else None
+    if manager == "apk":
+        try:
+            return parse_apk_installed(apk_db.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return None
+    return None
 
 
 # --------------------------------------------------------------------------------------
@@ -480,10 +552,22 @@ def trim_record(record: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------------------
 
 
-def default_cache_path() -> Path:
+def default_cache_path(platform: str | None = None) -> Path:
+    """Per-OS cache location (``DEB_SEC_AUDIT_CACHE_DB`` overrides everywhere).
+
+    Linux ``$XDG_CACHE_HOME`` or ``~/.cache``; macOS ``~/Library/Caches``;
+    Windows ``%LOCALAPPDATA%``.
+    """
     override = os.environ.get("DEB_SEC_AUDIT_CACHE_DB")
     if override:
         return Path(override)
+    system = platform or sys.platform
+    if system == "win32":
+        local = os.environ.get("LOCALAPPDATA")
+        root = Path(local) if local else Path.home() / "AppData" / "Local"
+        return root / "deb-sec-audit" / "Cache" / "osv.db"
+    if system == "darwin":
+        return Path.home() / "Library" / "Caches" / "deb-sec-audit" / "osv.db"
     base = os.environ.get("XDG_CACHE_HOME")
     root = Path(base) if base else Path.home() / ".cache"
     return root / "deb-sec-audit" / "osv.db"
@@ -760,7 +844,7 @@ class OSVClient:
 
 def scan_packages(
     packages: Sequence[InstalledPackage],
-    ecosystem: str,
+    ecosystems: str | Sequence[str],
     cache: LocalOSVCache,
     *,
     client: OSVClient | None = None,
@@ -768,34 +852,42 @@ def scan_packages(
 ) -> CVEScanResult:
     """Resolve advisories for ``packages`` using the cache first, then OSV for misses.
 
-    Each unique ``(osv_name, osv_version)`` pair is queried once; its advisories are
-    attached to every binary package built from it. In ``offline`` mode no network
-    client is used, stale cache entries are accepted and never-cached sources are
-    counted in ``uncached``.
+    Each unique ``(osv_name, osv_version)`` pair is queried once per ecosystem and the
+    advisory IDs are unioned across ecosystems; they are attached to every binary
+    package built from that source. In ``offline`` mode no network client is used,
+    stale cache entries are accepted and never-cached sources are counted in
+    ``uncached``.
     """
-    unique = {p.name: p for p in packages}  # one entry per binary package
-    pkgs = [unique[name] for name in sorted(unique)]
-    result = CVEScanResult(ecosystem=ecosystem, packages_scanned=len(pkgs), offline=offline)
+    ecos = [ecosystems] if isinstance(ecosystems, str) else list(dict.fromkeys(ecosystems))
+    unique = {(p.name, p.version): p for p in packages}  # one entry per installed package
+    pkgs = [unique[key] for key in sorted(unique)]
+    result = CVEScanResult(
+        ecosystem=ecos[0] if ecos else None,
+        ecosystems=ecos,
+        packages_scanned=len(pkgs),
+        offline=offline,
+    )
     result.resolution_counts = {
         "source": sum(1 for p in pkgs if p.resolution == "source"),
         "binary": sum(1 for p in pkgs if p.resolution == "binary"),
     }
     keys = sorted({(p.osv_name, p.osv_version) for p in pkgs})
-    cached = cache.load_ecosystem(ecosystem, allow_stale=offline)
 
-    resolved: dict[tuple[str, str], list[str]] = {}
-    misses: list[tuple[str, str]] = []
-    for key in keys:
-        if key in cached:
-            resolved[key] = cached[key]
-            result.cache_hits += 1
-        else:
-            misses.append(key)
+    resolved: dict[tuple[str, str], set[str]] = {key: set() for key in keys}
+    misses: list[tuple[str, str, str]] = []  # (ecosystem, name, version)
+    for eco in ecos:
+        cached = cache.load_ecosystem(eco, allow_stale=offline)
+        for key in keys:
+            if key in cached:
+                resolved[key].update(cached[key])
+                result.cache_hits += 1
+            else:
+                misses.append((eco, *key))
     result.cache_misses = len(misses)
 
     known_vulns: dict[str, Vulnerability] = {}
     if offline:
-        result.uncached = len(misses)
+        result.uncached = len({(name, version) for _, name, version in misses})
         all_ids = {vid for ids in resolved.values() for vid in ids}
         known_vulns.update(cache.get_vulns(all_ids))
     else:
@@ -803,7 +895,7 @@ def scan_packages(
         client = client or OSVClient()
         try:
             if misses:
-                _fetch_misses(misses, ecosystem, cache, client, resolved, known_vulns, result)
+                _fetch_misses(misses, cache, client, resolved, known_vulns, result)
             all_ids = {vid for ids in resolved.values() for vid in ids}
             known_vulns.update(cache.get_vulns(all_ids - known_vulns.keys()))
             # Backfill advisory details that a previous run failed to fetch.
@@ -837,7 +929,9 @@ def scan_packages(
                     pkg.name, pkg.version, pkg.osv_name, pkg.osv_version, vulns, pkg.resolution
                 )
             )
-    result.findings.sort(key=lambda f: (-SEVERITY_ORDER[f.max_severity], -f.base_score, f.package))
+    result.findings.sort(
+        key=lambda f: (-SEVERITY_ORDER[f.max_severity], -f.base_score, f.package, f.version)
+    )
     return result
 
 
@@ -875,34 +969,33 @@ def inherit_notice_severity(vulns: Sequence[Vulnerability]) -> list[Vulnerabilit
 
 
 def _fetch_misses(
-    misses: list[tuple[str, str]],
-    ecosystem: str,
+    misses: list[tuple[str, str, str]],
     cache: LocalOSVCache,
     client: OSVClient,
-    resolved: dict[tuple[str, str], list[str]],
+    resolved: dict[tuple[str, str], set[str]],
     known_vulns: dict[str, Vulnerability],
     result: CVEScanResult,
 ) -> None:
     queries = [
         {"package": {"name": name, "ecosystem": ecosystem}, "version": version}
-        for name, version in misses
+        for ecosystem, name, version in misses
     ]
     try:
         batch = client.query_batch(queries)
     except (httpx.HTTPError, ValueError) as exc:
         result.errors.append(f"OSV querybatch failed: {exc}")
-        result.uncached = len(misses)
+        result.uncached = len({(name, version) for _, name, version in misses})
         return
 
     stubs: dict[str, str] = {}
-    entries: list[tuple[str, str, list[str]]] = []
-    for (name, version), vulns in zip(misses, batch, strict=True):
+    entries: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for (ecosystem, name, version), vulns in zip(misses, batch, strict=True):
         ids = sorted({str(v["id"]) for v in vulns if v.get("id")})
         for v in vulns:
             if v.get("id"):
                 stubs[str(v["id"])] = str(v.get("modified", ""))
-        resolved[(name, version)] = ids
-        entries.append((name, version, ids))
+        resolved[(name, version)].update(ids)
+        entries.setdefault(ecosystem, []).append((name, version, ids))
 
     cached_vulns = cache.get_vulns(stubs)
     to_fetch = [
@@ -917,4 +1010,5 @@ def _fetch_misses(
         known_vulns.update({str(r.get("id")): normalize_vulnerability(r) for r in records})
         if errors:
             result.errors.append(f"{len(errors)} advisory detail lookups failed")
-    cache.put_packages(ecosystem, entries)
+    for ecosystem, rows in entries.items():
+        cache.put_packages(ecosystem, rows)

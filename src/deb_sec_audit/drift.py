@@ -8,6 +8,7 @@ so two scans of an unchanged host produce byte-identical ``controls``,
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,6 +31,8 @@ def build_snapshot(
     *,
     hostname: str = "",
     ecosystem: str | None = None,
+    distro: str | None = None,
+    family: str | None = None,
     generated_at: datetime | None = None,
 ) -> dict[str, Any]:
     controls = {
@@ -42,9 +45,16 @@ def build_snapshot(
     }
     vulnerabilities: dict[str, dict[str, Any]] = {}
     if cve is not None:
+        names = Counter(f.package for f in cve.findings)
         for finding in cve.findings:
+            # Several installed versions of one name (e.g. RPM kernels) get versioned keys.
+            label = (
+                finding.package
+                if names[finding.package] == 1
+                else f"{finding.package}@{finding.version}"
+            )
             for vuln in finding.vulnerabilities:
-                vulnerabilities[f"{finding.package}::{vuln.id}"] = {
+                vulnerabilities[f"{label}::{vuln.id}"] = {
                     "package": finding.package,
                     "version": finding.version,
                     "id": vuln.id,
@@ -56,7 +66,12 @@ def build_snapshot(
         "schema_version": SCHEMA_VERSION,
         "tool_version": __version__,
         "generated_at": timestamp.isoformat(),
-        "host": {"hostname": hostname, "ecosystem": ecosystem},
+        "host": {
+            "hostname": hostname,
+            "ecosystem": ecosystem,
+            "distro": distro,
+            "family": family,
+        },
         "score": hardening.score,
         "cve_scanned": cve is not None and cve.uncached == 0 and not cve.errors,
         "controls": controls,

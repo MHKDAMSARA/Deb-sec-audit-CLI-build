@@ -493,3 +493,156 @@ def test_cache_migrates_v01_schema(tmp_path: Path) -> None:
         assert "vuln_cache" not in tables
         assert "vuln_records" in tables
         assert cache.stats()["schema_version"] == 2
+
+
+# ---------------------------------------------------------------- v0.3: rpm / apk / multi-ecosystem
+
+from deb_sec_audit.cve_scanner import (  # noqa: E402
+    RPM_QUERYFORMAT,
+    default_cache_path,
+    parse_apk_installed,
+    parse_rpm_output,
+    source_rpm_name,
+)
+
+# %{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SOURCERPM}
+RPM_OUT = (
+    "openssl-libs\t1\t3.0.7\t25.el9_3\tx86_64\topenssl-3.0.7-25.el9_3.src.rpm\n"
+    "openssl\t1\t3.0.7\t25.el9_3\tx86_64\topenssl-3.0.7-25.el9_3.src.rpm\n"
+    "bash\t0\t5.1.8\t9.el9\tx86_64\tbash-5.1.8-9.el9.src.rpm\n"
+    "kernel-core\t0\t5.14.0\t427.13.1.el9_4\tx86_64\tkernel-5.14.0-427.13.1.el9_4.src.rpm\n"
+    "kernel-core\t0\t5.14.0\t503.11.1.el9_5\tx86_64\tkernel-5.14.0-503.11.1.el9_5.src.rpm\n"
+    "gpg-pubkey\t0\tfd431d51\t4ae0493b\t(none)\t(none)\n"
+    "short line\n"
+)
+
+APK_DB = """\
+C:Q1abc=
+P:musl
+V:1.2.5-r9
+A:x86_64
+o:musl
+
+P:libcrypto3
+V:3.3.2-r4
+A:x86_64
+o:openssl
+
+P:busybox-binsh
+V:1.37.0-r12
+o:busybox
+"""
+
+
+def test_rpm_queryformat_columns() -> None:
+    assert RPM_QUERYFORMAT.count("\\t") == 5  # literal \t escapes, expanded by rpm itself
+    assert RPM_QUERYFORMAT.startswith("%{NAME}") and "%{SOURCERPM}" in RPM_QUERYFORMAT
+
+
+def test_source_rpm_name() -> None:
+    assert source_rpm_name("openssl-3.0.7-25.el9_3.src.rpm") == "openssl"
+    assert source_rpm_name("python3.11-3.11.7-1.el9.src.rpm") == "python3.11"
+    assert source_rpm_name("(none)") == ""
+
+
+def test_parse_rpm_output_keeps_epoch_and_all_kernels() -> None:
+    pkgs = parse_rpm_output(RPM_OUT)
+    by = {(p.name, p.version): p for p in pkgs}
+    libs = by[("openssl-libs", "1:3.0.7-25.el9_3")]
+    assert (libs.osv_name, libs.osv_version, libs.resolution) == (
+        "openssl",
+        "1:3.0.7-25.el9_3",
+        "source",
+    )
+    assert ("bash", "5.1.8-9.el9") in by  # epoch 0 -> no prefix
+    kernels = [p for p in pkgs if p.name == "kernel-core"]
+    assert len(kernels) == 2 and {k.osv_name for k in kernels} == {"kernel"}
+    assert not any(p.name == "gpg-pubkey" for p in pkgs)
+
+
+def test_parse_apk_installed_uses_origin() -> None:
+    pkgs = {p.name: p for p in parse_apk_installed(APK_DB)}
+    assert pkgs["libcrypto3"].osv_name == "openssl"
+    assert pkgs["libcrypto3"].osv_version == "3.3.2-r4"
+    assert pkgs["busybox-binsh"].osv_name == "busybox"
+    assert len(pkgs) == 3
+
+
+def test_list_installed_packages_per_manager(tmp_path: Path) -> None:
+    rpm = list_installed_packages(FakeRunner({("rpm", "-qa"): ok(RPM_OUT)}), manager="rpm")
+    assert rpm is not None and len(rpm) == 5
+    db = tmp_path / "installed"
+    db.write_text(APK_DB, encoding="utf-8")
+    apk = list_installed_packages(FakeRunner({}), manager="apk", apk_db=db)
+    assert apk is not None and len(apk) == 3
+    assert list_installed_packages(FakeRunner({}), manager="apk", apk_db=tmp_path / "x") is None
+    assert list_installed_packages(FakeRunner({}), manager="pacman") is None
+
+
+def test_scan_unions_advisories_across_ecosystems(tmp_path: Path) -> None:
+    baseos, appstream = (
+        "Red Hat:enterprise_linux:9::baseos",
+        "Red Hat:enterprise_linux:9::appstream",
+    )
+    seen: list[tuple[str, str]] = []
+    records = {
+        "RHSA-2024:0001": {"id": "RHSA-2024:0001", "modified": "m", "upstream": ["CVE-2024-0001"],
+                           "severity": [{"type": "CVSS_V3", "score": CRITICAL_VECTOR}]},
+        "RHSA-2024:0002": {"id": "RHSA-2024:0002", "modified": "m", "upstream": ["CVE-2024-0002"]},
+    }  # fmt: skip
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/querybatch"):
+            results = []
+            for q in json.loads(request.content)["queries"]:
+                eco, name = q["package"]["ecosystem"], q["package"]["name"]
+                seen.append((eco, name))
+                vid = {
+                    (baseos, "openssl"): "RHSA-2024:0001",
+                    (appstream, "openssl"): "RHSA-2024:0002",
+                }
+                hit = vid.get((eco, name))
+                results.append({"vulns": [{"id": hit, "modified": "m"}]} if hit else {})
+            return httpx.Response(200, json={"results": results})
+        return httpx.Response(200, json=records[request.url.path.rsplit("/", 1)[-1]])
+
+    pkgs = parse_rpm_output(RPM_OUT)
+    with LocalOSVCache(tmp_path / "osv.db") as cache:
+        result = scan_packages(
+            pkgs,
+            [baseos, appstream],
+            cache,
+            client=OSVClient(transport=httpx.MockTransport(handler)),
+        )
+        assert result.ecosystems == [baseos, appstream]
+        assert {e for e, _ in seen} == {baseos, appstream}
+        findings = {f.package: f for f in result.findings}
+        assert [v.id for v in findings["openssl-libs"].vulnerabilities] == [
+            "RHSA-2024:0001",
+            "RHSA-2024:0002",
+        ]
+        # second run: every (ecosystem, source) pair now comes from the cache
+        again = scan_packages(pkgs, [baseos, appstream], cache, offline=True)
+        assert again.cache_misses == 0 and again.uncached == 0
+        assert [f.package for f in again.findings] == [f.package for f in result.findings]
+
+
+@pytest.mark.parametrize(
+    ("platform", "env", "expected_tail"),
+    [
+        ("linux", {"XDG_CACHE_HOME": "/xdg"}, ("xdg", "deb-sec-audit", "osv.db")),
+        ("darwin", {}, ("Library", "Caches", "deb-sec-audit", "osv.db")),
+        ("win32", {"LOCALAPPDATA": "C:/Users/u/AppData/Local"},
+         ("Local", "deb-sec-audit", "Cache", "osv.db")),
+    ],
+)  # fmt: skip
+def test_default_cache_path_per_os(
+    monkeypatch: pytest.MonkeyPatch, platform: str, env: dict[str, str], expected_tail: tuple
+) -> None:
+    for var in ("DEB_SEC_AUDIT_CACHE_DB", "XDG_CACHE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert default_cache_path(platform).parts[-len(expected_tail) :] == expected_tail
+    monkeypatch.setenv("DEB_SEC_AUDIT_CACHE_DB", "/custom/osv.db")
+    assert default_cache_path(platform) == Path("/custom/osv.db")

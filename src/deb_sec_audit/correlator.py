@@ -74,11 +74,18 @@ SAND_LABEL = {
 
 @dataclass(frozen=True)
 class ServiceProfile:
-    """Maps source-package name patterns to a systemd unit and its process names."""
+    """Maps source/binary package name patterns to systemd units and process names.
 
-    unit: str
+    ``units`` lists the Debian-style name first, then RHEL/SUSE-style names.
+    """
+
+    units: tuple[str, ...]
     processes: frozenset[str]
     source_patterns: tuple[str, ...]
+
+    @property
+    def unit(self) -> str:
+        return self.units[0]
 
     def matches(self, finding: PackageFinding) -> bool:
         names = (finding.source, finding.package)
@@ -86,25 +93,42 @@ class ServiceProfile:
 
 
 SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
-    ServiceProfile("ssh.service", frozenset({"sshd"}), ("openssh", "openssh-server")),
-    ServiceProfile("nginx.service", frozenset({"nginx"}), ("nginx", "nginx-*")),
-    ServiceProfile("apache2.service", frozenset({"apache2", "httpd"}), ("apache2", "apache2-*")),
     ServiceProfile(
-        "postgresql.service",
+        ("ssh.service", "sshd.service"), frozenset({"sshd"}), ("openssh", "openssh-server")
+    ),
+    ServiceProfile(("nginx.service",), frozenset({"nginx"}), ("nginx", "nginx-*")),
+    ServiceProfile(
+        ("apache2.service", "httpd.service"),
+        frozenset({"apache2", "httpd", "httpd-prefork"}),
+        ("apache2", "apache2-*", "httpd", "httpd-*"),
+    ),
+    ServiceProfile(
+        ("postgresql.service",),
         frozenset({"postgres", "postgresql"}),
-        ("postgresql", "postgresql-[0-9]*"),
+        ("postgresql", "postgresql-[0-9]*", "postgresql[0-9]*", "postgresql-server"),
     ),
     ServiceProfile(
-        "mysql.service",
+        ("mysql.service", "mysqld.service", "mariadb.service"),
         frozenset({"mysqld", "mariadbd"}),
-        ("mysql-[0-9]*", "mysql-server*", "mariadb", "mariadb-[0-9]*", "mariadb-server*"),
+        (
+            "mysql",
+            "mysql-[0-9]*",
+            "mysql-server*",
+            "mariadb",
+            "mariadb-[0-9]*",
+            "mariadb-server*",
+        ),
     ),
     ServiceProfile(
-        "docker.service",
+        ("docker.service",),
         frozenset({"dockerd", "docker-proxy"}),
-        ("docker.io", "docker-ce", "moby-engine"),
+        ("docker.io", "docker-ce", "moby-engine", "docker"),
     ),
-    ServiceProfile("redis-server.service", frozenset({"redis-server"}), ("redis", "redis-server")),
+    ServiceProfile(
+        ("redis-server.service", "redis.service"),
+        frozenset({"redis-server"}),
+        ("redis", "redis-server"),
+    ),
 )
 
 
@@ -352,7 +376,9 @@ def correlate(
     result = CorrelationResult(kernel_pass_ratio=kernel_pass_ratio)
     for finding in findings:
         profile = _profile_for(finding)
-        service = by_unit.get(profile.unit) if profile else None
+        service = (
+            next((by_unit[u] for u in profile.units if u in by_unit), None) if profile else None
+        )
         attributed = _attributed_sockets(finding, profile, service, sockets)
 
         if not attributed:

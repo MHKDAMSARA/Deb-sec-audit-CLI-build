@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,12 @@ TOOL_NAME = "deb-sec-audit"
 TOOL_URI = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build"
 ROOT_BASE_ID = "ROOTPATH"
 DPKG_STATUS_URI = "var/lib/dpkg/status"
+#: Where each package manager records installed packages (the location of CVE results).
+PACKAGE_DB_URI: dict[str, str] = {
+    "dpkg": DPKG_STATUS_URI,
+    "rpm": "var/lib/rpm/rpmdb.sqlite",
+    "apk": "lib/apk/db/installed",
+}
 FINGERPRINT_KEY = "debSecAudit/v1"
 
 LEVEL_FOR_SEVERITY: dict[str, str] = {
@@ -52,6 +59,8 @@ _FALLBACK_URI: dict[str, str] = {
     "firewall": "etc/ufw/ufw.conf",
     "privilege": "usr/bin",
     "apparmor": "sys/kernel/security/apparmor/profiles",
+    "selinux": "etc/selinux/config",
+    "mac": "sys/kernel/security/lsm",
     "patching": "etc/apt/apt.conf.d/20auto-upgrades",
     "filesystem": "proc/mounts",
 }
@@ -213,13 +222,21 @@ def _vulnerability_results(
     correlation: CorrelationResult,
     ecosystem: str | None,
     rules: dict[str, dict[str, Any]],
+    db_uri: str,
 ) -> list[dict[str, Any]]:
-    findings = {f.package: f for f in cve.findings}
+    findings = {(f.package, f.version): f for f in cve.findings}
+    names = Counter(f.package for f in cve.findings)
     results: list[dict[str, Any]] = []
     for risk in correlation.risks:
-        finding = findings.get(risk.package)
+        finding = findings.get((risk.package, risk.version))
         if finding is None:
             continue
+        # Several installed versions of one name (e.g. RPM kernels) need distinct identities.
+        identity = (
+            finding.package
+            if names[finding.package] == 1
+            else f"{finding.package}@{finding.version}"
+        )
         logical = {
             "name": finding.package,
             "fullyQualifiedName": f"{ecosystem or 'deb'}/{finding.package}@{finding.version}",
@@ -239,9 +256,9 @@ def _vulnerability_results(
                     "ruleId": vuln.id,
                     "level": LEVEL_FOR_SEVERITY[risk.effective_risk],
                     "message": {"text": message},
-                    "locations": [_location(DPKG_STATUS_URI, 1, logical)],
+                    "locations": [_location(db_uri, 1, logical)],
                     "partialFingerprints": {
-                        FINGERPRINT_KEY: _fingerprint(vuln.id, DPKG_STATUS_URI, finding.package)
+                        FINGERPRINT_KEY: _fingerprint(vuln.id, db_uri, identity)
                     },
                     "properties": _clean(
                         {
@@ -280,12 +297,15 @@ def build_sarif(
     hostname: str = "",
     ecosystem: str | None = None,
     notes: Sequence[str] = (),
+    package_manager: str = "dpkg",
+    distro: str | None = None,
 ) -> dict[str, Any]:
     """Build a SARIF v2.1.0 log (as a dict) for one scan."""
     rules: dict[str, dict[str, Any]] = {}
     results = _control_results(hardening, rules)
     if cve is not None:
-        results += _vulnerability_results(cve, correlation, ecosystem, rules)
+        db_uri = PACKAGE_DB_URI.get(package_manager, DPKG_STATUS_URI)
+        results += _vulnerability_results(cve, correlation, ecosystem, rules, db_uri)
 
     ordered_rules = [rules[rule_id] for rule_id in sorted(rules)]
     index = {rule["id"]: i for i, rule in enumerate(ordered_rules)}
@@ -320,6 +340,7 @@ def build_sarif(
         "properties": _clean(
             {
                 "hostname": hostname or None,
+                "distro": distro,
                 "ecosystem": ecosystem,
                 "cisScore": hardening.score,
                 "riskFormula": FORMULA,

@@ -270,7 +270,10 @@ def test_to_uri_normalises_host_paths() -> None:
     assert to_uri("C:\\lab\\proc\\mounts") == "lab/proc/mounts"
 
 
-def test_cli_writes_valid_sarif(tmp_path: Path) -> None:
+def test_cli_writes_valid_sarif(tmp_path: Path, monkeypatch) -> None:
+    import deb_sec_audit.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")  # Linux path everywhere
     out = tmp_path / "report.sarif"
     result = CliRunner().invoke(
         app,

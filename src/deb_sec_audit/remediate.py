@@ -8,10 +8,13 @@ The generated script:
 * writes sysctl settings to a dedicated drop-in and validates ``sshd -t`` before
   reloading, restoring the backup automatically if validation fails;
 * enables unattended security upgrades through a late-sorting APT drop-in
-  (APT applies the *last* value it reads).
+  (APT applies the *last* value it reads) on Debian/Ubuntu, or dnf-automatic on
+  RHEL-family systems;
+* reloads ``ssh.service`` or ``sshd.service``, whichever the host uses.
 
-AppArmor, mount, firewall, SUID and systemd findings are listed as commented
-manual-review guidance. Nothing here modifies the live system; it only renders text.
+AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings are
+listed as commented manual-review guidance. Nothing here modifies the live system;
+it only renders text.
 """
 
 from __future__ import annotations
@@ -34,7 +37,13 @@ from deb_sec_audit.hardening import (
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-deb-sec-audit.conf"
 APT_DROPIN = "/etc/apt/apt.conf.d/99zz-deb-sec-audit-auto-upgrades"
-MANUAL_CATEGORIES = frozenset({"firewall", "systemd", "privilege", "apparmor", "filesystem"})
+DNF_CONF = "/etc/dnf/automatic.conf"
+DNF5_CONF = "/etc/dnf/dnf5-plugins/automatic.conf"
+MANUAL_CATEGORIES = frozenset(
+    {"firewall", "systemd", "privilege", "apparmor", "selinux", "mac", "filesystem"}
+)
+#: Update controls that have no safe automatic fix and are listed for manual review.
+MANUAL_CONTROLS = frozenset({"zypper.automatic-updates", "updates.automatic"})
 
 _HEADER = """#!/usr/bin/env bash
 # ------------------------------------------------------------------------------
@@ -189,7 +198,10 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
         "            exit 1",
         "        fi",
         "    fi",
-        '    run systemctl reload ssh.service || log "WARNING: reload or restart sshd manually"',
+        "    # Debian/Ubuntu name the unit ssh.service; RHEL-family and SUSE use sshd.service.",
+        "    ssh_unit=sshd.service",
+        "    if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi",
+        '    run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart sshd manually"',
         "else",
         '    log "sshd_config not present; skipping SSH remediation"',
         "fi",
@@ -198,7 +210,7 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
 
 
 def _apt_section(failed: Sequence[CheckResult]) -> list[str]:
-    apt = [c for c in failed if c.category == "patching"]
+    apt = [c for c in failed if c.control_id.startswith("apt.")]
     if not apt:
         return []
     lines = [
@@ -229,8 +241,45 @@ def _apt_section(failed: Sequence[CheckResult]) -> list[str]:
     return lines
 
 
+def _dnf_section(failed: Sequence[CheckResult]) -> list[str]:
+    dnf = [c for c in failed if c.control_id == "dnf.automatic-updates"]
+    if not dnf:
+        return []
+    lines = [
+        "",
+        "# ==============================================================================",
+        "# Automatic security updates (dnf-automatic)",
+        "# ==============================================================================",
+    ]
+    for check in dnf:
+        lines.append(f"#   {check.control_id}: current={check.actual}")
+    dnf5_body = "[commands]\\napply_updates = yes\\nupgrade_type = security"
+    sed_expr = (
+        "-e 's/^[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "
+        "-e 's/^[[:space:]]*upgrade_type[[:space:]]*=.*/upgrade_type = security/'"
+    )
+    lines += [
+        "if command -v dnf5 >/dev/null 2>&1; then",
+        "    run dnf5 install -y dnf5-plugin-automatic \\",
+        '        || log "WARNING: could not install dnf5-plugin-automatic"',
+        "    run mkdir -p /etc/dnf/dnf5-plugins",
+        f"    backup {DNF5_CONF}",
+        f"    write_file {DNF5_CONF} \"$(printf '{dnf5_body}')\"",
+        '    run systemctl enable --now dnf5-automatic.timer || log "WARNING: enable the timer"',
+        "else",
+        '    run dnf install -y dnf-automatic || log "WARNING: could not install dnf-automatic"',
+        f"    backup {DNF_CONF}",
+        f"    run sed -i {sed_expr} {DNF_CONF}",
+        '    run systemctl enable --now dnf-automatic.timer || log "WARNING: enable the timer"',
+        "fi",
+    ]
+    return lines
+
+
 def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str]) -> list[str]:
-    manual = [c for c in failed if c.category in MANUAL_CATEGORIES]
+    manual = [
+        c for c in failed if c.category in MANUAL_CATEGORIES or c.control_id in MANUAL_CONTROLS
+    ]
     if not manual:
         return []
     lines = [
@@ -257,6 +306,7 @@ def generate_script(checks: Sequence[CheckResult], unexpected_suid: Sequence[str
         _sysctl_section(failed)
         + _ssh_section(failed)
         + _apt_section(failed)
+        + _dnf_section(failed)
         + _manual_section(failed, unexpected_suid)
     )
     if not sections:

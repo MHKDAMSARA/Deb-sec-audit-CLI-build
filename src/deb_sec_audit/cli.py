@@ -1,8 +1,14 @@
-"""Command-line interface for deb-sec-audit (typer + rich)."""
+"""Command-line interface for deb-sec-audit (typer + rich).
+
+Runs on Linux, Windows and macOS (cmd, PowerShell and POSIX terminals). Host
+checks are Linux-only; elsewhere ``scan`` explains how to audit a Linux host or
+WSL, while ``diff`` and the cache commands work everywhere.
+"""
 
 from __future__ import annotations
 
 import json
+import platform as pyplatform
 import socket
 import sys
 from pathlib import Path
@@ -14,13 +20,13 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
-from deb_sec_audit import __version__
+from deb_sec_audit import __author__, __email__, __version__
+from deb_sec_audit.banner import banner_enabled, print_banner
 from deb_sec_audit.correlator import CorrelationResult, correlate, kernel_weight
 from deb_sec_audit.cve_scanner import (
     CVEScanResult,
     LocalOSVCache,
     default_cache_path,
-    detect_ecosystem,
     list_installed_packages,
     parse_os_release,
     scan_packages,
@@ -42,6 +48,7 @@ from deb_sec_audit.hardening import (
     HardeningReport,
     run_hardening_audit,
 )
+from deb_sec_audit.platforms import Platform, current_system, detect_platform
 from deb_sec_audit.remediate import write_script
 from deb_sec_audit.sarif import build_sarif, write_sarif
 
@@ -51,12 +58,15 @@ EXIT_CRITICAL = 2
 EXIT_ERROR = 3
 
 ADVANCED = "Advanced (lab / forensics)"
+AUTHOR_LINE = f"by {__author__} <{__email__}>"
 
 app = typer.Typer(
     name="deb-sec-audit",
-    help="Deterministic Debian/Ubuntu hardening audit, CVE scanning, risk correlation "
-    "and configuration drift detection.",
-    no_args_is_help=True,
+    help="Deterministic Linux hardening audit, distro-aware CVE scanning, risk correlation "
+    "and configuration drift detection (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, "
+    "openSUSE, Alpine and more).",
+    epilog=f"Made {AUTHOR_LINE}",
+    no_args_is_help=False,
     add_completion=False,
     pretty_exceptions_enable=False,
 )
@@ -77,29 +87,67 @@ CacheOption = Annotated[
     Path | None,
     typer.Option(
         "--cache-db",
-        help="SQLite cache path (default: ~/.cache/deb-sec-audit/osv.db; "
+        help="SQLite cache path (default: per-OS user cache directory; "
         "env DEB_SEC_AUDIT_CACHE_DB).",
         dir_okay=False,
     ),
 ]
 
 
+def _configure_streams() -> None:
+    """Make output safe wherever the stream is not already UTF-8.
+
+    On Windows, pipes, files and the ``NUL`` device default to a legacy code page
+    (cp1252/cp437) that cannot encode the banner and table characters; ``NUL`` even
+    reports ``isatty()``, so the stream encoding is checked instead. Real consoles
+    already use UTF-8 and are left untouched.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if encoding == "utf8":
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+        except (AttributeError, ValueError, OSError):
+            continue
+
+
 def _version_callback(value: bool) -> None:
     if value:
-        out.print(f"deb-sec-audit {__version__}")
+        out.print(f"deb-sec-audit {__version__}\n{AUTHOR_LINE}")
         raise typer.Exit()
 
 
-@app.callback()
+def _show_banner(ctx: typer.Context, console: Console = out) -> None:
+    disabled = bool((ctx.obj or {}).get("no_banner")) if ctx is not None else False
+    if banner_enabled(console, disabled=disabled):
+        print_banner(console)
+
+
+@app.callback(invoke_without_command=True)
 def main(
+    ctx: typer.Context,
     version: Annotated[
         bool,
         typer.Option(
             "--version", callback=_version_callback, is_eager=True, help="Show version and exit."
         ),
     ] = False,
+    no_banner: Annotated[
+        bool,
+        typer.Option(
+            "--no-banner",
+            help="Do not show the start-up banner (also: DEB_SEC_AUDIT_NO_BANNER=1).",
+        ),
+    ] = False,
 ) -> None:
     """deb-sec-audit command group."""
+    _configure_streams()
+    ctx.obj = {"no_banner": no_banner}
+    if ctx.invoked_subcommand is None:
+        _show_banner(ctx)
+        out.print(ctx.get_help())
+        raise typer.Exit()
 
 
 # --------------------------------------------------------------------------------------
@@ -109,6 +157,7 @@ def main(
 
 @app.command()
 def scan(
+    ctx: typer.Context,
     offline: Annotated[
         bool, typer.Option("--offline", help="Use only the local OSV cache (no network).")
     ] = False,
@@ -174,7 +223,7 @@ def scan(
         Path,
         typer.Option(
             "--sys-root",
-            help="Alternate /sys tree for AppArmor checks.",
+            help="Alternate /sys tree for AppArmor and SELinux checks.",
             file_okay=False,
             rich_help_panel=ADVANCED,
         ),
@@ -185,31 +234,45 @@ def scan(
     ] = Path("/etc/os-release"),
 ) -> None:
     """Audit hardening, scan installed packages for CVEs and correlate host risk."""
+    system = current_system()
+    os_info = parse_os_release(os_release) if system == "linux" else {}
+    host = detect_platform(os_info, system)
+    hostname = socket.gethostname()
+    if not as_json:
+        _show_banner(ctx)
+    if not host.supported:
+        _unsupported_platform(host, hostname, as_json=as_json, sarif_out=sarif_out)
+        raise typer.Exit(EXIT_OK)
+
     status_console = err if as_json else out
     with status_console.status(
-        "Auditing kernel, SSH, firewall, SUID, AppArmor, patching, mounts, sockets, systemd..."
+        "Auditing kernel, SSH, firewall, SUID, MAC, patching, mounts, sockets, systemd..."
     ):
-        hardening = run_hardening_audit(proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t)
+        hardening = run_hardening_audit(
+            proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t, family=host.family
+        )
 
-    os_info = parse_os_release(os_release)
-    ecosystem = detect_ecosystem(os_info)
+    ecosystem = host.ecosystem
     cve: CVEScanResult | None = None
     notes: list[str] = []
 
     if skip_cve:
         notes.append("CVE scan skipped (--skip-cve)")
-    elif ecosystem is None:
-        notes.append("Unsupported or undetected distribution: CVE scan skipped")
+    elif not host.ecosystems:
+        name = host.pretty_name or host.distro_id or "this distribution"
+        notes.append(f"OSV publishes no vulnerability data for {name}: CVE scan skipped")
     else:
-        packages = list_installed_packages()
+        packages = list_installed_packages(manager=host.package_manager)
         if packages is None:
-            notes.append("dpkg-query unavailable: CVE scan skipped")
+            notes.append(f"{host.package_manager} package inventory unavailable: CVE scan skipped")
         else:
             label = "Reading OSV cache" if offline else "Querying OSV.dev"
-            with status_console.status(f"{label} for {len(packages)} packages ({ecosystem})..."):
+            with status_console.status(
+                f"{label} for {len(packages)} packages ({', '.join(host.ecosystems)})..."
+            ):
                 try:
                     with LocalOSVCache(cache_db) as cache:
-                        cve = scan_packages(packages, ecosystem, cache, offline=offline)
+                        cve = scan_packages(packages, host.ecosystems, cache, offline=offline)
                 except Exception as exc:  # degrade gracefully: never abort the audit
                     notes.append(f"CVE scan failed: {exc}")
             if cve is not None and cve.uncached:
@@ -225,9 +288,15 @@ def scan(
         kernel_pass_ratio=hardening.category_pass_ratio("kernel"),
     )
 
-    hostname = socket.gethostname()
     if save_baseline:
-        snapshot = build_snapshot(hardening, cve, hostname=hostname, ecosystem=ecosystem)
+        snapshot = build_snapshot(
+            hardening,
+            cve,
+            hostname=hostname,
+            ecosystem=ecosystem,
+            distro=host.distro_id,
+            family=host.family,
+        )
         save_snapshot(snapshot, save_baseline)
         notes.append(f"Baseline saved to {save_baseline}")
     if remediate_out:
@@ -241,6 +310,8 @@ def scan(
             hostname=hostname,
             ecosystem=ecosystem,
             notes=[*hardening.notes, *(cve.errors if cve else []), *notes],
+            package_manager=host.package_manager,
+            distro=host.distro_id or None,
         )
         write_sarif(sarif, sarif_out)
         notes.append(
@@ -255,6 +326,7 @@ def scan(
                 "hostname": hostname,
                 "os": os_info.get("PRETTY_NAME"),
                 "ecosystem": ecosystem,
+                "platform": host.to_dict(),
             },
             "hardening": hardening.to_dict(),
             "cve": cve.to_dict() if cve else None,
@@ -263,16 +335,52 @@ def scan(
         }
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
-        _render_scan(hostname, os_info, ecosystem, hardening, cve, correlation, notes)
+        _render_scan(hostname, host, hardening, cve, correlation, notes)
 
     if fail_on_critical and correlation.has_critical:
         raise typer.Exit(EXIT_CRITICAL)
 
 
+def _unsupported_platform(
+    host: Platform, hostname: str, *, as_json: bool, sarif_out: Path | None
+) -> None:
+    """Explain how to audit a Linux host from Windows/macOS; emit empty JSON/SARIF."""
+    system_name = {"windows": "Windows", "darwin": "macOS"}.get(host.system, host.system)
+    detail = pyplatform.platform(terse=True)
+    notes = [
+        f"Host security checks run on Linux; this computer runs {system_name} ({detail}).",
+        "To audit a Linux server, install deb-sec-audit there and run 'deb-sec-audit scan'.",
+    ]
+    if host.system == "windows":
+        notes.append(
+            "To audit WSL on this PC, install it inside WSL and run: wsl deb-sec-audit scan"
+        )
+    notes.append("Commands that work here: diff, cache-stats, clear-cache, --help, --version.")
+    if sarif_out:
+        empty = build_sarif(HardeningReport(), None, correlate([], [], None), hostname=hostname)
+        empty["runs"][0]["invocations"][0]["toolExecutionNotifications"] = [
+            {"level": "note", "message": {"text": note}} for note in notes
+        ]
+        write_sarif(empty, sarif_out)
+    if as_json:
+        payload = {
+            "tool": "deb-sec-audit",
+            "version": __version__,
+            "host": {"hostname": hostname, "platform": host.to_dict()},
+            "supported": False,
+            "notes": notes,
+        }
+        sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        return
+    body = f"[bold yellow]{escape(notes[0])}[/]\n\n" + "\n".join(
+        f"  • {escape(note)}" for note in notes[1:]
+    )
+    out.print(Panel(body, title=f"deb-sec-audit {__version__}", expand=False))
+
+
 def _render_scan(
     hostname: str,
-    os_info: dict[str, str],
-    ecosystem: str | None,
+    host: Platform,
     hardening: HardeningReport,
     cve: CVEScanResult | None,
     correlation: CorrelationResult,
@@ -285,10 +393,12 @@ def _render_scan(
     )
     kernel = hardening.category_pass_ratio("kernel")
     kernel_txt = "n/a" if kernel is None else f"{kernel:.0%}"
+    ecosystems = ", ".join(host.ecosystems) or "none (CVE data unavailable)"
     summary = (
         f"[bold]Host:[/] {escape(hostname)}    "
-        f"[bold]OS:[/] {escape(os_info.get('PRETTY_NAME', 'unknown'))}    "
-        f"[bold]Ecosystem:[/] {ecosystem or 'n/a'}\n"
+        f"[bold]OS:[/] {escape(host.pretty_name or 'unknown')}    "
+        f"[bold]Family:[/] {host.family} ({host.package_manager})\n"
+        f"[bold]OSV ecosystem:[/] {escape(ecosystems)}\n"
         f"[bold]CIS hardening score:[/] [{score_style}]{score_txt}[/]  "
         f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)  "
         f"[bold]Kernel CIS:[/] {kernel_txt} (W_kern {kernel_weight(kernel):.3f})"
@@ -404,11 +514,14 @@ def _render_scan(
 
 @app.command()
 def diff(
+    ctx: typer.Context,
     baseline: Annotated[Path, typer.Argument(help="Baseline snapshot JSON.")],
     current: Annotated[Path, typer.Argument(help="Current snapshot JSON.")],
     as_json: Annotated[bool, typer.Option("--json", help="Emit drift report as JSON.")] = False,
 ) -> None:
     """Compare two snapshots. Exit 1 if drift is detected, 0 if clean."""
+    if not as_json:
+        _show_banner(ctx)
     try:
         before = load_snapshot(baseline)
         after = load_snapshot(current)
@@ -472,10 +585,13 @@ def _render_drift(report: DriftReport) -> None:
 
 @app.command("cache-stats")
 def cache_stats(
+    ctx: typer.Context,
     cache_db: CacheOption = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit stats as JSON.")] = False,
 ) -> None:
     """Show local OSV cache statistics."""
+    if not as_json:
+        _show_banner(ctx)
     path = cache_db or default_cache_path()
     if not path.exists():
         if as_json:
@@ -499,8 +615,9 @@ def cache_stats(
 
 
 @app.command("clear-cache")
-def clear_cache(cache_db: CacheOption = None) -> None:
+def clear_cache(ctx: typer.Context, cache_db: CacheOption = None) -> None:
     """Delete all cached OSV entries."""
+    _show_banner(ctx)
     path = cache_db or default_cache_path()
     if not path.exists():
         out.print(f"No cache at {escape(str(path))}")
