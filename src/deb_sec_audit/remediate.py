@@ -6,9 +6,12 @@ The generated script:
 * requires root when applying;
 * backs up every file it touches to ``/var/backups/deb-sec-audit-<timestamp>/``;
 * writes sysctl settings to a dedicated drop-in and validates ``sshd -t`` before
-  reloading, restoring the backup automatically if validation fails.
+  reloading, restoring the backup automatically if validation fails;
+* enables unattended security upgrades through a late-sorting APT drop-in
+  (APT applies the *last* value it reads).
 
-Nothing here modifies the live system; it only renders text.
+AppArmor, mount, firewall, SUID and systemd findings are listed as commented
+manual-review guidance. Nothing here modifies the live system; it only renders text.
 """
 
 from __future__ import annotations
@@ -19,6 +22,8 @@ from pathlib import Path
 
 from deb_sec_audit import __version__
 from deb_sec_audit.hardening import (
+    APT_UNATTENDED_KEY,
+    APT_UPDATE_KEY,
     FAIL,
     SSHD_CANONICAL,
     SYSCTL_CONTROLS,
@@ -28,6 +33,8 @@ from deb_sec_audit.hardening import (
 
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-deb-sec-audit.conf"
+APT_DROPIN = "/etc/apt/apt.conf.d/99zz-deb-sec-audit-auto-upgrades"
+MANUAL_CATEGORIES = frozenset({"firewall", "systemd", "privilege", "apparmor", "filesystem"})
 
 _HEADER = """#!/usr/bin/env bash
 # ------------------------------------------------------------------------------
@@ -121,7 +128,8 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
         f"backup {SYSCTL_DROPIN}",
         f"write_file {SYSCTL_DROPIN} \"$(printf '{body}')\"",
         f"run chmod 0644 {SYSCTL_DROPIN}",
-        "run sysctl --system",
+        f'run sysctl --system || log "WARNING: sysctl --system reported errors; '
+        f'review {SYSCTL_DROPIN}"',
     ]
     return lines
 
@@ -149,17 +157,25 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
             "# WARNING: ensure a working SSH key is installed for every admin account "
             "before disabling password authentication."
         )
+    managed = " ".join(lower[k] for k in keys)
     lines += [
         "if [[ -f /etc/ssh/sshd_config ]]; then",
         "    backup /etc/ssh/sshd_config",
-        "    if grep -Eqi '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\\.d/' "
-        "/etc/ssh/sshd_config; then",
-        "        # Drop-in is read first (first value wins in sshd).",
+        "    # sshd keeps the first value it reads: the drop-in only wins if its Include",
+        "    # (absolute or relative to /etc/ssh) comes before every directive we manage.",
+        f"    include_first=\"$(awk -v keys='{managed}' '",
+        r'        BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) want[k[i]] = 1 }',
+        r'        { line = tolower($0); sub(/^[ \t]+/, "", line) }',
+        r'        line ~ /^include[ \t]+(\/etc\/ssh\/)?sshd_config\.d\// { print "yes"; exit }',
+        r'        line ~ /^match[ \t]/ { print "no"; exit }',
+        r'        { split(line, f, /[ \t=]+/); if (f[1] in want) { print "no"; exit } }',
+        "    ' /etc/ssh/sshd_config)\"",
+        '    if [[ "${include_first}" == "yes" ]]; then',
         f"        backup {SSHD_DROPIN}",
         f"        write_file {SSHD_DROPIN} \"$(printf '{body}')\"",
         f"        run chmod 0644 {SSHD_DROPIN}",
         "    else",
-        "        # No Include directive: prepend settings to the main file.",
+        "        # No (early enough) Include: prepend settings to the main file instead.",
         f"        run sed -i {sed_cmds} /etc/ssh/sshd_config",
         "    fi",
         '    if [[ "${APPLY}" -eq 1 ]]; then',
@@ -173,7 +189,7 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
         "            exit 1",
         "        fi",
         "    fi",
-        "    run systemctl reload ssh.service",
+        '    run systemctl reload ssh.service || log "WARNING: reload or restart sshd manually"',
         "else",
         '    log "sshd_config not present; skipping SSH remediation"',
         "fi",
@@ -181,8 +197,40 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
     return lines
 
 
+def _apt_section(failed: Sequence[CheckResult]) -> list[str]:
+    apt = [c for c in failed if c.category == "patching"]
+    if not apt:
+        return []
+    lines = [
+        "",
+        "# ==============================================================================",
+        "# Automatic security updates (unattended-upgrades)",
+        "# ==============================================================================",
+    ]
+    for check in apt:
+        lines.append(f"#   {check.control_id}: current={check.actual} expected={check.expected}")
+        if check.evidence:
+            lines.append(f"#     evidence: {check.evidence}")
+    lines.append(
+        f"# The drop-in sorts after the other apt.conf.d parts, so its values win "
+        f"(APT keeps the last value). It does not touch {APT_DROPIN.rsplit('/', 1)[0]}/"
+        "20auto-upgrades."
+    )
+    body = f'{APT_UPDATE_KEY} "1";\\n{APT_UNATTENDED_KEY} "1";'
+    lines += [
+        "if ! command -v unattended-upgrade >/dev/null 2>&1; then",
+        "    { run apt-get update && run apt-get install -y unattended-upgrades; } \\",
+        '        || log "WARNING: could not install unattended-upgrades"',
+        "fi",
+        f"backup {APT_DROPIN}",
+        f"write_file {APT_DROPIN} \"$(printf '{body}')\"",
+        f"run chmod 0644 {APT_DROPIN}",
+    ]
+    return lines
+
+
 def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str]) -> list[str]:
-    manual = [c for c in failed if c.category in {"firewall", "systemd", "privilege"}]
+    manual = [c for c in failed if c.category in MANUAL_CATEGORIES]
     if not manual:
         return []
     lines = [
@@ -206,7 +254,10 @@ def generate_script(checks: Sequence[CheckResult], unexpected_suid: Sequence[str
     failed = [c for c in checks if c.status == FAIL]
     parts = [_HEADER.format(version=__version__).rstrip("\n")]
     sections = (
-        _sysctl_section(failed) + _ssh_section(failed) + _manual_section(failed, unexpected_suid)
+        _sysctl_section(failed)
+        + _ssh_section(failed)
+        + _apt_section(failed)
+        + _manual_section(failed, unexpected_suid)
     )
     if not sections:
         sections = ["", "# No automatically remediable findings.", 'log "nothing to do"']

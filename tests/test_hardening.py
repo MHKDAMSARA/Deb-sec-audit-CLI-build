@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import SS_OUTPUT, FakeRunner, ok, systemctl_show
+from conftest import SS_OUTPUT, FakeRunner, ok, systemctl_show, write_tree
 from deb_sec_audit._utils import CommandResult
 from deb_sec_audit.hardening import (
     FAIL,
@@ -22,8 +22,10 @@ from deb_sec_audit.hardening import (
     compute_score,
     parse_ss_output,
     parse_sshd_config,
+    parse_sshd_directives,
     parse_systemctl_show,
     run_hardening_audit,
+    sshd_effective_config,
 )
 
 HARDENED_SYSCTL = {
@@ -271,11 +273,14 @@ def test_compute_score_ignores_skips() -> None:
 def test_run_hardening_audit_degrades_gracefully(tmp_path: Path) -> None:
     report = run_hardening_audit(
         proc_root=tmp_path / "proc",
+        sys_root=tmp_path / "sys",
         sshd_config=tmp_path / "sshd_config",
+        apt_dir=tmp_path / "apt",
         suid_dirs=[tmp_path / "bin"],
         runner=FakeRunner({}),
     )
     assert report.score is None
+    assert report.skipped == len(report.checks)
     assert report.sockets == []
     assert not report.systemd_available
     assert any("ss unavailable" in n for n in report.notes)
@@ -301,7 +306,9 @@ def test_run_hardening_audit_full(make_proc, tmp_path: Path) -> None:
 
     report = run_hardening_audit(
         proc_root=make_proc(HARDENED_SYSCTL),
+        sys_root=tmp_path / "sys",
         sshd_config=cfg,
+        apt_dir=tmp_path / "apt",
         suid_dirs=[tmp_path / "none"],
         runner=runner,
     )
@@ -311,3 +318,128 @@ def test_run_hardening_audit_full(make_proc, tmp_path: Path) -> None:
     assert report.passed == 14
     assert report.failed == 4
     assert report.score == pytest.approx(77.8)
+    assert report.category_pass_ratio("kernel") == 1.0
+    assert report.category_pass_ratio("systemd") == 0.0
+    assert report.category_pass_ratio("apparmor") is None  # all skipped
+    assert any("sshd -T unavailable" in n for n in report.notes)
+
+
+# ---------------------------------------------------------------- OpenSSH precedence
+
+
+def test_sshd_first_match_wins_with_provenance(tmp_path: Path) -> None:
+    write_tree(
+        tmp_path,
+        {
+            "sshd_config.d/10-hardening.conf": "# hardening\nPasswordAuthentication no\n",
+            "sshd_config.d/50-cloud.conf": "PasswordAuthentication yes\nX11Forwarding yes\n",
+            "sshd_config": "Include sshd_config.d/*.conf\nX11Forwarding no\nPermitRootLogin no\n",
+        },
+    )
+    directives = parse_sshd_directives(tmp_path / "sshd_config")
+    assert directives["passwordauthentication"].value == "no"
+    assert directives["passwordauthentication"].path.endswith("sshd_config.d/10-hardening.conf")
+    assert directives["passwordauthentication"].line == 2
+    assert directives["x11forwarding"].value == "yes"  # 50-cloud.conf is read before line 2
+    assert directives["permitrootlogin"].where.endswith("sshd_config:3")
+
+    results = {r.control_id: r for r in check_sshd(tmp_path / "sshd_config")}
+    x11 = results["ssh.X11Forwarding"]
+    assert x11.status == FAIL
+    assert x11.evidence.endswith("sshd_config.d/50-cloud.conf:2")
+    assert x11.line == 2
+    assert results["ssh.MaxAuthTries"].evidence.startswith("keyword not set")
+
+
+def test_sshd_match_inside_include_only_affects_that_file(tmp_path: Path) -> None:
+    # OpenSSH restores the global context after an Included file ends.
+    write_tree(
+        tmp_path,
+        {
+            "sshd_config.d/10-match.conf": "Match User backup\nPermitRootLogin yes\n",
+            "sshd_config": "Include sshd_config.d/*.conf\nPermitRootLogin no\n",
+        },
+    )
+    assert parse_sshd_config(tmp_path / "sshd_config")["permitrootlogin"] == "no"
+
+
+def test_sshd_trailing_comment_and_quotes(tmp_path: Path) -> None:
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text('PermitRootLogin no # comment\nBanner "/etc/issue.net"\n')
+    parsed = parse_sshd_config(cfg)
+    assert parsed["permitrootlogin"] == "no"
+    assert parsed["banner"] == "/etc/issue.net"
+
+
+SSHD_T_OUTPUT = """\
+port 22
+permitrootlogin without-password
+passwordauthentication no
+x11forwarding no
+permitemptypasswords no
+maxauthtries 3
+clientaliveinterval 300
+"""
+
+
+def test_sshd_t_effective_config_preferred(tmp_path: Path) -> None:
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("PasswordAuthentication no\nMaxAuthTries 6\n")
+    runner = FakeRunner({("sshd", "-T"): ok(SSHD_T_OUTPUT)})
+    results = {r.control_id: r for r in check_sshd(cfg, runner=runner)}
+    assert ("sshd", "-T", "-f", str(cfg)) in runner.calls
+    pw = results["ssh.PasswordAuthentication"]
+    assert pw.status == PASS and pw.actual == "no"
+    assert pw.evidence.startswith("sshd -T (effective); set at")
+    # effective value disagrees with the static parse -> effective wins, both reported
+    tries = results["ssh.MaxAuthTries"]
+    assert tries.status == PASS and tries.actual == "3"
+    assert "static parse found '6'" in tries.evidence
+    # legacy spelling normalised; unset keyword reported as default
+    assert results["ssh.PermitRootLogin"].actual == "prohibit-password (default)"
+
+
+def test_sshd_t_not_permitted_falls_back_to_static(tmp_path: Path) -> None:
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("PermitRootLogin no\n")
+    denied = CommandResult(1, "", "sshd: no hostkeys available -- exiting.")
+    runner = FakeRunner({("sshd", "-T"): denied})
+    assert sshd_effective_config(runner, cfg) is None
+    result = {r.control_id: r for r in check_sshd(cfg, runner=runner)}["ssh.PermitRootLogin"]
+    assert result.status == PASS
+    assert result.evidence.endswith("sshd_config:1")
+
+
+def test_sshd_t_tries_usr_sbin_when_not_on_path(tmp_path: Path) -> None:
+    cfg = tmp_path / "sshd_config"
+    cfg.write_text("")
+    runner = FakeRunner({("/usr/sbin/sshd", "-T"): ok(SSHD_T_OUTPUT)})
+    effective = sshd_effective_config(runner, cfg)
+    assert effective is not None and effective["maxauthtries"] == "3"
+
+
+# ---------------------------------------------------------------- systemd sandbox levels
+
+
+@pytest.mark.parametrize(
+    ("props", "level"),
+    [
+        ({"nnp": "yes", "protect_system": "strict"}, "strict"),
+        ({"nnp": "yes", "protect_system": "full"}, "strict"),
+        ({"nnp": "yes"}, "partial"),
+        ({"private_tmp": "yes"}, "partial"),
+        ({"protect_system": "yes"}, "partial"),
+        ({}, "none"),
+    ],
+)
+def test_sandbox_levels(props: dict[str, str], level: str) -> None:
+    svc = parse_systemctl_show("nginx.service", systemctl_show(**props))
+    assert svc.sandbox_level == level
+
+
+def test_fragment_path_used_as_location() -> None:
+    svc = parse_systemctl_show(
+        "nginx.service", systemctl_show(fragment="/usr/lib/systemd/system/nginx.service")
+    )
+    assert svc.fragment_path == "/usr/lib/systemd/system/nginx.service"
+    assert {c.location for c in check_services([svc])} == {svc.fragment_path}

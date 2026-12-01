@@ -1,0 +1,5 @@
+overlay / overlay rw,relatime 0 0
+proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
+tmpfs /dev tmpfs rw,nosuid,size=65536k,mode=755 0 0
+shm /dev/shm tmpfs rw,nosuid,nodev,relatime,size=65536k 0 0
+tmpfs /tmp tmpfs rw,relatime,size=1048576k 0 0

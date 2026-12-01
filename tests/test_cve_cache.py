@@ -8,20 +8,25 @@ import pytest
 
 from conftest import FakeRunner, ok
 from deb_sec_audit.cve_scanner import (
+    BAND_MIDPOINT,
     CACHE_TTL_SECONDS,
+    DPKG_FORMAT,
     InstalledPackage,
     LocalOSVCache,
     OSVClient,
+    PackageFinding,
     Vulnerability,
     cvss3_base_score,
     detect_ecosystem,
     extract_severity,
+    extract_severity_details,
     inherit_notice_severity,
     list_installed_packages,
     normalize_vulnerability,
     parse_dpkg_output,
     parse_os_release,
     scan_packages,
+    trim_record,
 )
 
 UBUNTU_2204 = """\
@@ -79,28 +84,51 @@ def test_parse_os_release_missing(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- dpkg
 
 
+# ${Package}\t${Version}\t${source:Package}\t${source:Version}\t${Status}
 DPKG_OUT = (
-    "openssh-server\t1:8.9p1-3ubuntu0.6\tinstall ok installed\topenssh\t1:8.9p1-3ubuntu0.6\n"
-    "openssh-client\t1:8.9p1-3ubuntu0.6\tinstall ok installed\topenssh\t1:8.9p1-3ubuntu0.6\n"
-    "libssl3\t3.0.2-0ubuntu1.15\tinstall ok installed\topenssl\t3.0.2-0ubuntu1.15\n"
-    "removed-pkg\t1.0\tdeinstall ok config-files\tremoved-pkg\t1.0\n"
-    "half\t2.0\tinstall ok half-configured\t\t\n"
-    "bash\t5.1-6ubuntu1\tinstall ok installed\n"
+    "openssh-server\t1:8.9p1-3ubuntu0.6\topenssh\t1:8.9p1-3ubuntu0.6\tinstall ok installed\n"
+    "openssh-client\t1:8.9p1-3ubuntu0.6\topenssh\t1:8.9p1-3ubuntu0.6\tinstall ok installed\n"
+    "libssl3\t3.0.2-0ubuntu1.15\topenssl\t3.0.2-0ubuntu1.15\tinstall ok installed\n"
+    "libfoo1\t1.2-3+b1\tfoo\t1.2-3\thold ok installed\n"
+    "removed-pkg\t1.0\tremoved-pkg\t1.0\tdeinstall ok config-files\n"
+    "half\t2.0\thalf\t2.0\tinstall ok half-configured\n"
     "malformed line\n"
 )
 
 
-def test_parse_dpkg_output_filters_installed() -> None:
-    pkgs = parse_dpkg_output(DPKG_OUT)
-    assert [p.name for p in pkgs] == ["bash", "libssl3", "openssh-client", "openssh-server"]
-    bash = pkgs[0]
-    assert bash.source == "bash" and bash.source_version == "5.1-6ubuntu1"
-    assert pkgs[1].source == "openssl"
+def test_dpkg_format_column_order() -> None:
+    assert DPKG_FORMAT == (
+        "${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\t${Status}\\n"
+    )
+
+
+def test_parse_dpkg_v02_layout() -> None:
+    pkgs = {p.name: p for p in parse_dpkg_output(DPKG_OUT)}
+    assert sorted(pkgs) == ["libfoo1", "libssl3", "openssh-client", "openssh-server"]
+    assert pkgs["libssl3"].osv_name == "openssl"
+    assert pkgs["libssl3"].resolution == "source"
+    # binNMU: binary version carries +b1, OSV is queried with the source version
+    assert pkgs["libfoo1"].osv_version == "1.2-3"
+    assert pkgs["libfoo1"].version == "1.2-3+b1"
+
+
+def test_parse_dpkg_legacy_layouts_and_binary_fallback() -> None:
+    v01 = "libssl3\t3.0.2-1\tinstall ok installed\topenssl\t3.0.2-1\n"
+    three_col = "bash\t5.1-6ubuntu1\tinstall ok installed\n"
+    empty_source = "curl\t7.81.0-1\t\t\tinstall ok installed\n"
+    pkgs = {p.name: p for p in parse_dpkg_output(v01 + three_col + empty_source)}
+    assert pkgs["libssl3"].osv_name == "openssl"
+    for name in ("bash", "curl"):
+        assert pkgs[name].resolution == "binary"
+        assert pkgs[name].osv_name == name
+        assert pkgs[name].osv_version == pkgs[name].version
 
 
 def test_list_installed_packages_missing_dpkg() -> None:
     assert list_installed_packages(FakeRunner({})) is None
-    assert len(list_installed_packages(FakeRunner({("dpkg-query",): ok(DPKG_OUT)}))) == 4
+    runner = FakeRunner({("dpkg-query",): ok(DPKG_OUT)})
+    assert len(list_installed_packages(runner)) == 4
+    assert runner.calls[0][2] == "-f=" + DPKG_FORMAT
 
 
 # ---------------------------------------------------------------- severity
@@ -199,12 +227,14 @@ class MockOSV:
         self.batch_calls = 0
         self.detail_calls = 0
         self.batch_sizes: list[int] = []
+        self.queries: list[tuple[str, str]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/querybatch"):
             self.batch_calls += 1
             queries = json.loads(request.content)["queries"]
             self.batch_sizes.append(len(queries))
+            self.queries += [(q["package"]["name"], q["version"]) for q in queries]
             results = []
             for q in queries:
                 if q["package"]["name"] == "openssl":
@@ -285,3 +315,181 @@ def test_notice_inherits_sibling_severity() -> None:
     out = {v.id: v.severity for v in inherit_notice_severity(vulns)}
     assert out["USN-0001-1"] == "HIGH"
     assert out["USN-0002-1"] == "UNKNOWN"
+
+
+# ---------------------------------------------------------------- v0.2: source resolution
+
+
+def test_source_resolution_queries_each_source_once(tmp_path: Path) -> None:
+    mock = MockOSV()
+    pkgs = [
+        InstalledPackage("libssl3", "3.0.2-0ubuntu1.15", "openssl", "3.0.2-0ubuntu1.15"),
+        InstalledPackage("openssl", "3.0.2-0ubuntu1.15", "openssl", "3.0.2-0ubuntu1.15"),
+        InstalledPackage("libssl3", "3.0.2-0ubuntu1.15", "openssl", "3.0.2-0ubuntu1.15"),
+        InstalledPackage("libfoo1", "1.2-3+b1", "foo", "1.2-3"),
+        InstalledPackage("bash", "5.1-6ubuntu1"),  # no source reported -> binary fallback
+    ]
+    with LocalOSVCache(tmp_path / "osv.db") as cache:
+        result = scan_packages(
+            pkgs,
+            "Ubuntu:22.04:LTS",
+            cache,
+            client=OSVClient(transport=httpx.MockTransport(mock.handler)),
+        )
+    assert sorted(mock.queries) == [
+        ("bash", "5.1-6ubuntu1"),
+        ("foo", "1.2-3"),
+        ("openssl", "3.0.2-0ubuntu1.15"),
+    ]
+    assert result.packages_scanned == 4  # duplicate binary row collapsed
+    assert result.resolution_counts == {"source": 3, "binary": 1}
+    assert [(f.package, f.source, f.resolution) for f in result.findings] == [
+        ("libssl3", "openssl", "source"),
+        ("openssl", "openssl", "source"),
+    ]
+
+
+def test_advisories_deduplicated_per_binary_package(tmp_path: Path) -> None:
+    usn = {
+        "id": "USN-0001-1",
+        "modified": "2024-01-02T00:00:00Z",
+        "upstream": ["CVE-2024-0001"],
+        "summary": "Generic notice",
+    }
+    stub = {"id": VULN_RECORD["id"], "modified": VULN_RECORD["modified"]}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/querybatch"):
+            results = []
+            for q in json.loads(request.content)["queries"]:
+                if q.get("page_token") == "page-2":
+                    usn_stub = {"id": usn["id"], "modified": usn["modified"]}
+                    results.append({"vulns": [stub, usn_stub]})  # repeats page 1's advisory
+                elif q["package"]["name"] == "openssl":
+                    results.append({"vulns": [stub, stub], "next_page_token": "page-2"})
+                else:
+                    results.append({})
+            return httpx.Response(200, json={"results": results})
+        vuln_id = request.url.path.rsplit("/", 1)[-1]
+        return httpx.Response(200, json=VULN_RECORD if vuln_id == VULN_RECORD["id"] else usn)
+
+    with LocalOSVCache(tmp_path / "osv.db") as cache:
+        result = scan_packages(
+            PKGS,
+            "Ubuntu:22.04:LTS",
+            cache,
+            client=OSVClient(transport=httpx.MockTransport(handler)),
+        )
+    findings = {f.package: f for f in result.findings}
+    for name in ("libssl3", "openssl"):  # every binary built from the source is covered
+        ids = [v.id for v in findings[name].vulnerabilities]
+        assert ids == ["UBUNTU-CVE-2024-0001", "USN-0001-1"]
+    assert result.vulnerability_count == 4  # 2 advisories x 2 binary packages
+    assert result.unique_cves == 1
+    notice = findings["openssl"].vulnerabilities[1]
+    assert (notice.severity, notice.severity_source, notice.base_score) == (
+        "HIGH",
+        "inherited",
+        8.0,
+    )
+
+
+# ---------------------------------------------------------------- v0.2: base scores
+
+
+def test_base_score_follows_severity_source() -> None:
+    distro = normalize_vulnerability(
+        {
+            "id": "UBUNTU-CVE-2024-0005",
+            "severity": [
+                {"type": "Ubuntu", "score": "medium"},
+                {"type": "CVSS_V3", "score": CRITICAL_VECTOR},
+            ],
+        }
+    )
+    assert (distro.severity, distro.severity_source, distro.base_score, distro.cvss_score) == (
+        "MEDIUM",
+        "distro",
+        5.5,
+        9.8,
+    )
+    cvss = normalize_vulnerability(
+        {"id": "GENERIC-1", "severity": [{"type": "CVSS_V3", "score": CRITICAL_VECTOR}]}
+    )
+    assert (cvss.severity, cvss.severity_source, cvss.base_score) == ("CRITICAL", "cvss", 9.8)
+    unrated = normalize_vulnerability({"id": "DSA-0001-1"})
+    assert (unrated.severity, unrated.severity_source, unrated.base_score) == (
+        "UNKNOWN",
+        "none",
+        5.5,
+    )
+    assert extract_severity_details({"database_specific": {"severity": "HIGH"}}) == (
+        "HIGH",
+        "database",
+        None,
+    )
+
+
+def test_package_base_score_ignores_unrated_when_rated_exist() -> None:
+    def finding(*vulns: Vulnerability) -> PackageFinding:
+        return PackageFinding("pkg", "1.0", "pkg", "1.0", vulns)
+
+    assert finding(Vulnerability("A", "LOW"), Vulnerability("B")).base_score == 2.0
+    assert finding(Vulnerability("B")).base_score == BAND_MIDPOINT["UNKNOWN"] == 5.5
+    mixed = finding(
+        Vulnerability("A", "HIGH"),
+        Vulnerability("C", "CRITICAL", severity_source="cvss", score=9.1),
+    )
+    assert (mixed.base_score, mixed.max_severity) == (9.1, "CRITICAL")
+
+
+def test_trim_record_preserves_normalisation() -> None:
+    record = {
+        "id": "DEBIAN-CVE-2024-0003",
+        "modified": "2024-03-01T00:00:00Z",
+        "aliases": ["CVE-2024-0003"],
+        "details": "Line one.\n" + "x" * 2000,
+        "affected": [
+            {
+                "package": {"name": "foo", "ecosystem": "Debian:12"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}]}],
+                "versions": ["1.0-1", "1.2-3"],
+                "ecosystem_specific": {"urgency": "medium", "binaries": ["libfoo1"]},
+            }
+        ],
+    }
+    slim = trim_record(record)
+    assert slim["affected"] == [{"ecosystem_specific": {"urgency": "medium"}}]
+    assert len(slim["details"]) == 500
+    assert normalize_vulnerability(slim) == normalize_vulnerability(record)
+
+
+def test_cache_migrates_v01_schema(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = tmp_path / "osv.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE package_cache (
+            ecosystem TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL,
+            vuln_ids TEXT NOT NULL, fetched_at REAL NOT NULL,
+            PRIMARY KEY (ecosystem, package, version));
+        CREATE TABLE vuln_cache (
+            id TEXT PRIMARY KEY, modified TEXT NOT NULL, payload TEXT NOT NULL,
+            fetched_at REAL NOT NULL);
+        INSERT INTO package_cache VALUES ('Debian:12', 'openssl', '3.0.11-1', '["DSA-1"]', 1.0);
+        INSERT INTO vuln_cache VALUES ('DSA-1', '', '{}', 1.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+    with LocalOSVCache(db, clock=lambda: 2.0) as cache:
+        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") == ["DSA-1"]
+        tables = {
+            row[0]
+            for row in cache._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "vuln_cache" not in tables
+        assert "vuln_records" in tables
+        assert cache.stats()["schema_version"] == 2

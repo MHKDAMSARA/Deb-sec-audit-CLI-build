@@ -15,7 +15,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from deb_sec_audit import __version__
-from deb_sec_audit.correlator import CorrelationResult, correlate
+from deb_sec_audit.correlator import CorrelationResult, correlate, kernel_weight
 from deb_sec_audit.cve_scanner import (
     CVEScanResult,
     LocalOSVCache,
@@ -33,13 +33,24 @@ from deb_sec_audit.drift import (
     load_snapshot,
     save_snapshot,
 )
-from deb_sec_audit.hardening import FAIL, PASS, SKIP, HardeningReport, run_hardening_audit
+from deb_sec_audit.hardening import (
+    DEFAULT_PROC,
+    DEFAULT_SYS,
+    FAIL,
+    PASS,
+    SKIP,
+    HardeningReport,
+    run_hardening_audit,
+)
 from deb_sec_audit.remediate import write_script
+from deb_sec_audit.sarif import build_sarif, write_sarif
 
 EXIT_OK = 0
 EXIT_DRIFT = 1
 EXIT_CRITICAL = 2
 EXIT_ERROR = 3
+
+ADVANCED = "Advanced (lab / forensics)"
 
 app = typer.Typer(
     name="deb-sec-audit",
@@ -122,6 +133,15 @@ def scan(
             dir_okay=False,
         ),
     ] = None,
+    sarif_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--sarif-out",
+            metavar="PATH",
+            help="Write findings as SARIF v2.1.0 (GitHub Code Scanning compatible).",
+            dir_okay=False,
+        ),
+    ] = None,
     as_json: Annotated[
         bool, typer.Option("--json", help="Emit the full report as JSON on stdout.")
     ] = False,
@@ -132,7 +152,33 @@ def scan(
             help=f"Exit {EXIT_CRITICAL} if any CRITICAL effective risk is found.",
         ),
     ] = False,
+    sshd_t: Annotated[
+        bool,
+        typer.Option(
+            "--sshd-t/--no-sshd-t",
+            help="Prefer the effective config from 'sshd -T' when permitted (needs root); "
+            "falls back to static first-match-wins parsing.",
+        ),
+    ] = True,
     cache_db: CacheOption = None,
+    proc_root: Annotated[
+        Path,
+        typer.Option(
+            "--proc-root",
+            help="Alternate /proc tree for sysctl and mount checks.",
+            file_okay=False,
+            rich_help_panel=ADVANCED,
+        ),
+    ] = DEFAULT_PROC,
+    sys_root: Annotated[
+        Path,
+        typer.Option(
+            "--sys-root",
+            help="Alternate /sys tree for AppArmor checks.",
+            file_okay=False,
+            rich_help_panel=ADVANCED,
+        ),
+    ] = DEFAULT_SYS,
     os_release: Annotated[
         Path,
         typer.Option("--os-release", help="os-release file to read.", hidden=True),
@@ -140,8 +186,10 @@ def scan(
 ) -> None:
     """Audit hardening, scan installed packages for CVEs and correlate host risk."""
     status_console = err if as_json else out
-    with status_console.status("Auditing kernel, SSH, firewall, SUID, sockets, systemd..."):
-        hardening = run_hardening_audit()
+    with status_console.status(
+        "Auditing kernel, SSH, firewall, SUID, AppArmor, patching, mounts, sockets, systemd..."
+    ):
+        hardening = run_hardening_audit(proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t)
 
     os_info = parse_os_release(os_release)
     ecosystem = detect_ecosystem(os_info)
@@ -174,6 +222,7 @@ def scan(
         cve.findings if cve else [],
         hardening.sockets,
         hardening.services if hardening.systemd_available else None,
+        kernel_pass_ratio=hardening.category_pass_ratio("kernel"),
     )
 
     hostname = socket.gethostname()
@@ -184,6 +233,19 @@ def scan(
     if remediate_out:
         write_script(hardening.checks, remediate_out, hardening.unexpected_suid)
         notes.append(f"Remediation script written to {remediate_out} (dry-run by default)")
+    if sarif_out:
+        sarif = build_sarif(
+            hardening,
+            cve,
+            correlation,
+            hostname=hostname,
+            ecosystem=ecosystem,
+            notes=[*hardening.notes, *(cve.errors if cve else []), *notes],
+        )
+        write_sarif(sarif, sarif_out)
+        notes.append(
+            f"SARIF v2.1.0 written to {sarif_out} ({len(sarif['runs'][0]['results'])} results)"
+        )
 
     if as_json:
         report: dict[str, Any] = {
@@ -221,37 +283,49 @@ def _render_scan(
     score_style = (
         "dim" if score is None else ("green" if score >= 80 else "yellow" if score >= 60 else "red")
     )
+    kernel = hardening.category_pass_ratio("kernel")
+    kernel_txt = "n/a" if kernel is None else f"{kernel:.0%}"
     summary = (
-        f"[bold]Host:[/] {hostname}    [bold]OS:[/] {os_info.get('PRETTY_NAME', 'unknown')}    "
+        f"[bold]Host:[/] {escape(hostname)}    "
+        f"[bold]OS:[/] {escape(os_info.get('PRETTY_NAME', 'unknown'))}    "
         f"[bold]Ecosystem:[/] {ecosystem or 'n/a'}\n"
         f"[bold]CIS hardening score:[/] [{score_style}]{score_txt}[/]  "
-        f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)"
+        f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)  "
+        f"[bold]Kernel CIS:[/] {kernel_txt} (W_kern {kernel_weight(kernel):.3f})"
     )
     if cve is not None:
         sev = cve.severity_counts()
+        resolved = cve.resolution_counts
         summary += (
-            f"\n[bold]Packages:[/] {cve.packages_scanned}  [bold]Vulnerable:[/] "
-            f"{len(cve.findings)}  [bold]Advisories:[/] {cve.vulnerability_count} "
+            f"\n[bold]Packages:[/] {cve.packages_scanned} "
+            f"({resolved.get('source', 0)} source-resolved, "
+            f"{resolved.get('binary', 0)} binary fallback)  "
+            f"[bold]Vulnerable:[/] {len(cve.findings)}  "
+            f"[bold]Advisories:[/] {cve.vulnerability_count} "
             f"(C:{sev['CRITICAL']} H:{sev['HIGH']} M:{sev['MEDIUM']} L:{sev['LOW']} "
-            f"?:{sev['UNKNOWN']})  [bold]Cache:[/] {cve.cache_hits} hit / "
-            f"{cve.cache_misses} miss"
+            f"?:{sev['UNKNOWN']})  [bold]Unique CVEs:[/] {cve.unique_cves}  "
+            f"[bold]Cache:[/] {cve.cache_hits} hit / {cve.cache_misses} miss"
         )
     out.print(Panel(summary, title=f"deb-sec-audit {__version__}", expand=False))
 
     checks = Table(title="Hardening controls", show_lines=False)
     checks.add_column("Status")
-    checks.add_column("Control")
-    checks.add_column("Expected")
-    checks.add_column("Actual")
+    checks.add_column("Control", overflow="fold")
+    checks.add_column("Sev")
+    checks.add_column("Expected", overflow="fold")
+    checks.add_column("Actual", overflow="fold")
+    checks.add_column("Evidence", style="dim", overflow="fold")
     for c in sorted(
         hardening.checks, key=lambda c: ({FAIL: 0, PASS: 1, SKIP: 2}[c.status], c.control_id)
     ):
         style = STATUS_STYLE[c.status]
         checks.add_row(
             f"[{style}]{c.status}[/]",
-            c.control_id,
+            escape(c.control_id),
+            c.severity[:4],
             escape(c.expected),
             "-" if c.actual is None else escape(c.actual),
+            escape(c.evidence) or "-",
         )
     out.print(checks)
 
@@ -280,9 +354,10 @@ def _render_scan(
             "ProtectSystem",
             "ProtectHome",
             "PrivateTmp",
-            "Sandboxed",
+            "Level",
         ):
             svc.add_column(col)
+        level_style = {"strict": "green", "partial": "yellow", "none": "red"}
         for s in hardening.services:
             svc.add_row(
                 s.unit,
@@ -290,21 +365,23 @@ def _render_scan(
                 s.protect_system or "-",
                 s.protect_home or "-",
                 s.private_tmp or "-",
-                "[green]yes[/]" if s.sandboxed else "[red]no[/]",
+                f"[{level_style[s.sandbox_level]}]{s.sandbox_level}[/]",
             )
         out.print(svc)
 
     if correlation.risks:
         risks = Table(title="Correlated host risk (top 25)")
-        for col in ("Risk", "Advisory", "Package", "Exposure", "CVEs", "Context"):
+        for col in ("Risk", "R_eff", "Base", "Package", "Exposure", "Sandbox", "CVEs", "Context"):
             risks.add_column(col, overflow="fold")
         for r in correlation.risks[:25]:
             cves = ", ".join(r.cves[:3]) + (f" +{len(r.cves) - 3}" if len(r.cves) > 3 else "")
             risks.add_row(
                 f"[{RISK_STYLE[r.effective_risk]}]{r.effective_risk}[/]",
-                f"[{RISK_STYLE.get(r.advisory_severity, 'dim')}]{r.advisory_severity}[/]",
-                f"{r.package} {r.version}",
+                f"[bold]{r.effective_score:.1f}[/]",
+                f"{r.base_score:.1f}",
+                escape(f"{r.package} {r.version}"),
                 r.exposure,
+                r.sandbox_level,
                 cves or "-",
                 escape(r.context_note),
             )
@@ -313,6 +390,7 @@ def _render_scan(
         out.print(
             "Effective risk: "
             + "  ".join(f"[{RISK_STYLE[k]}]{k}[/]={counts[k]}" for k in reversed(list(counts)))
+            + f"   max R_eff: {correlation.max_score:.1f}"
         )
 
     for note in [*hardening.notes, *(cve.errors if cve else []), *notes]:
@@ -335,7 +413,7 @@ def diff(
         before = load_snapshot(baseline)
         after = load_snapshot(current)
     except SnapshotError as exc:
-        err.print(f"[bold red]error:[/] {exc}")
+        err.print(f"[bold red]error:[/] {escape(str(exc))}")
         raise typer.Exit(EXIT_ERROR) from exc
 
     report = diff_snapshots(before, after)
@@ -370,7 +448,7 @@ def _render_drift(report: DriftReport) -> None:
         for c in report.control_changes:
             table.add_row(
                 f"[{kind_style.get(c.kind, 'yellow')}]{c.kind}[/]",
-                c.control_id,
+                escape(c.control_id),
                 escape(f"{c.before_status or '-'} ({c.before_value})"),
                 escape(f"{c.after_status or '-'} ({c.after_value})"),
             )
@@ -403,7 +481,7 @@ def cache_stats(
         if as_json:
             sys.stdout.write(json.dumps({"path": str(path), "exists": False}) + "\n")
         else:
-            out.print(f"No cache at {path}")
+            out.print(f"No cache at {escape(str(path))}")
         return
     with LocalOSVCache(path) as cache:
         stats = cache.stats()
@@ -416,7 +494,7 @@ def cache_stats(
     for key, value in stats.items():
         if key == "ecosystems":
             value = ", ".join(f"{e['ecosystem']} ({e['packages']})" for e in value) or "-"
-        table.add_row(key, str(value))
+        table.add_row(key, escape(str(value)))
     out.print(table)
 
 
@@ -425,11 +503,11 @@ def clear_cache(cache_db: CacheOption = None) -> None:
     """Delete all cached OSV entries."""
     path = cache_db or default_cache_path()
     if not path.exists():
-        out.print(f"No cache at {path}")
+        out.print(f"No cache at {escape(str(path))}")
         return
     with LocalOSVCache(path) as cache:
         removed = cache.clear()
-    out.print(f"Removed {removed} cached entries from {path}")
+    out.print(f"Removed {removed} cached entries from {escape(str(path))}")
 
 
 if __name__ == "__main__":  # pragma: no cover

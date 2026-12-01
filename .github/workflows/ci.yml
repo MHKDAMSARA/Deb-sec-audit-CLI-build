@@ -17,12 +17,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, ubuntu-24.04]
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -32,14 +32,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
 
-      - name: Lint (ruff)
-        run: ruff check .
+      - name: Lint (make lint -> ruff check + ruff format --check)
+        run: make PYTHON=python lint
 
-      - name: Format check (ruff)
-        run: ruff format --check .
-
-      - name: Unit tests (pytest)
-        run: pytest -v
+      - name: Unit tests (make test -> pytest -v)
+        run: make PYTHON=python test
 
       - name: Smoke test - hardening scan
         run: |
@@ -56,6 +53,19 @@ jobs:
           test "$(stat -c %a remediate.sh)" = "750"
           ./remediate.sh   # dry-run only: must not modify the runner
 
+      - name: SARIF export validated against the OASIS SARIF 2.1.0 schema
+        run: |
+          deb-sec-audit scan --skip-cve --sarif-out results.sarif
+          pip install jsonschema
+          curl -fsSL https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json -o sarif-schema.json
+          python - <<'EOF'
+          import json
+          import jsonschema
+          doc = json.load(open("results.sarif"))
+          jsonschema.Draft7Validator(json.load(open("sarif-schema.json"))).validate(doc)
+          print("SARIF valid:", len(doc["runs"][0]["results"]), "results")
+          EOF
+
       - name: Smoke test - live OSV scan (network, non-blocking)
         if: matrix.python-version == '3.12'
         continue-on-error: true
@@ -66,3 +76,20 @@ jobs:
           deb-sec-audit scan --json > live.json
           deb-sec-audit scan --offline --json > offline.json
           deb-sec-audit cache-stats
+
+  vuln-lab:
+    name: Vulnerable lab (Docker, make demo)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build and run the lab; verify.py fails the job on unexpected results
+        run: make demo
+
+      - name: Upload lab artefacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vuln-lab-output
+          path: lab-out/
+          if-no-files-found: warn

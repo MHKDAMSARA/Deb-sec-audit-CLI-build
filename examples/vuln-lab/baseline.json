@@ -1,0 +1,147 @@
+{
+  "controls": {
+    "apparmor.enabled": {
+      "actual": "Y",
+      "expected": "Y",
+      "status": "PASS"
+    },
+    "apparmor.enforce": {
+      "actual": "0 in complain mode",
+      "expected": ">= 1 enforce, 0 complain",
+      "status": "PASS"
+    },
+    "apt.unattended-upgrade": {
+      "actual": "1",
+      "expected": "1",
+      "status": "PASS"
+    },
+    "apt.update-package-lists": {
+      "actual": "1",
+      "expected": "1",
+      "status": "PASS"
+    },
+    "firewall.active": {
+      "actual": "ufw: active",
+      "expected": "active",
+      "status": "PASS"
+    },
+    "mount./dev/shm.nodev": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "mount./dev/shm.noexec": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "mount./dev/shm.nosuid": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "mount./tmp.nodev": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "mount./tmp.noexec": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "mount./tmp.nosuid": {
+      "actual": "set",
+      "expected": "set",
+      "status": "PASS"
+    },
+    "ssh.ClientAliveInterval": {
+      "actual": "300",
+      "expected": "> 0",
+      "status": "PASS"
+    },
+    "ssh.MaxAuthTries": {
+      "actual": "3",
+      "expected": "<= 4",
+      "status": "PASS"
+    },
+    "ssh.PasswordAuthentication": {
+      "actual": "no",
+      "expected": "no",
+      "status": "PASS"
+    },
+    "ssh.PermitEmptyPasswords": {
+      "actual": "no",
+      "expected": "no",
+      "status": "PASS"
+    },
+    "ssh.PermitRootLogin": {
+      "actual": "no",
+      "expected": "no",
+      "status": "PASS"
+    },
+    "ssh.X11Forwarding": {
+      "actual": "no",
+      "expected": "no",
+      "status": "PASS"
+    },
+    "suid.unexpected": {
+      "actual": "0 unexpected",
+      "expected": "0 unexpected",
+      "status": "PASS"
+    },
+    "sysctl.fs.suid_dumpable": {
+      "actual": "0",
+      "expected": "0",
+      "status": "PASS"
+    },
+    "sysctl.kernel.randomize_va_space": {
+      "actual": "2",
+      "expected": "2",
+      "status": "PASS"
+    },
+    "sysctl.kernel.yama.ptrace_scope": {
+      "actual": "1",
+      "expected": "1",
+      "status": "PASS"
+    },
+    "sysctl.net.ipv4.conf.all.accept_redirects": {
+      "actual": "0",
+      "expected": "0",
+      "status": "PASS"
+    },
+    "sysctl.net.ipv4.conf.all.rp_filter": {
+      "actual": "1",
+      "expected": "1",
+      "status": "PASS"
+    },
+    "sysctl.net.ipv4.ip_forward": {
+      "actual": "0",
+      "expected": "0",
+      "status": "PASS"
+    },
+    "sysctl.net.ipv4.tcp_syncookies": {
+      "actual": "1",
+      "expected": "1",
+      "status": "PASS"
+    }
+  },
+  "cve_scanned": false,
+  "generated_at": "2026-01-01T00:00:00+00:00",
+  "host": {
+    "ecosystem": "Ubuntu:22.04:LTS",
+    "hostname": "vuln-lab.example"
+  },
+  "listening": {
+    "tcp/192.0.2.10:22": {
+      "address": "192.0.2.10",
+      "port": 22,
+      "process": "sshd",
+      "protocol": "tcp"
+    }
+  },
+  "schema_version": 1,
+  "score": 100.0,
+  "tool_version": "0.2.0",
+  "vulnerabilities": {}
+}

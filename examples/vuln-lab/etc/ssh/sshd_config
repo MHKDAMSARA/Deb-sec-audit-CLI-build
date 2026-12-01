@@ -1,0 +1,21 @@
+# deb-sec-audit VULNERABLE LAB -- intentionally insecure. Never use outside the lab container.
+#
+# OpenSSH keeps the FIRST value it reads for each keyword, and this Include comes
+# first, so sshd_config.d/50-lab-cloud.conf decides PasswordAuthentication even
+# though this file says "no" further down. Relative Include paths resolve
+# against /etc/ssh.
+Include sshd_config.d/*.conf
+
+Port 22
+PermitRootLogin yes
+PasswordAuthentication no
+PermitEmptyPasswords yes
+X11Forwarding yes
+MaxAuthTries 10
+ClientAliveInterval 0
+UsePAM yes
+Subsystem sftp /usr/lib/openssh/sftp-server
+
+# Settings below apply only to matching connections, never globally.
+Match User backup
+    PasswordAuthentication no

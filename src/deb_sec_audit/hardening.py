@@ -1,14 +1,16 @@
-"""OS, SSH, firewall, SUID, socket and systemd hardening auditor.
+"""OS, SSH, firewall, SUID, AppArmor, patching, mount, socket and systemd auditor.
 
 Every check is a pure, rule-based comparison between an observed value and a
 CIS-derived expectation. All filesystem roots and the command runner are
-injectable so the auditor can be unit-tested against fixtures.
+injectable so the auditor can be unit-tested against fixtures, and every probe
+degrades to ``SKIP`` when a file or binary is unavailable.
 """
 
 from __future__ import annotations
 
 import glob
 import ipaddress
+import json
 import os
 import re
 import stat
@@ -23,6 +25,12 @@ PASS = "PASS"
 FAIL = "FAIL"
 SKIP = "SKIP"
 
+DEFAULT_PROC = Path("/proc")
+DEFAULT_SYS = Path("/sys")
+DEFAULT_SSHD_CONFIG = Path("/etc/ssh/sshd_config")
+DEFAULT_APT_DIR = Path("/etc/apt")
+DEFAULT_UNATTENDED_BIN = Path("/usr/bin/unattended-upgrade")
+
 # --------------------------------------------------------------------------------------
 # Data model
 # --------------------------------------------------------------------------------------
@@ -30,7 +38,12 @@ SKIP = "SKIP"
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Result of a single hardening control."""
+    """Result of a single hardening control.
+
+    ``evidence`` explains where the observed value came from (``file:line``, a
+    command, or a compiled-in default). ``location``/``line`` carry the same
+    information as a machine-readable path for SARIF export (``line`` 0 = unknown).
+    """
 
     control_id: str
     category: str
@@ -39,6 +52,10 @@ class CheckResult:
     actual: str | None
     status: str
     remediation: str = ""
+    severity: str = "MEDIUM"
+    evidence: str = ""
+    location: str = ""
+    line: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -97,6 +114,7 @@ class ServiceSandbox:
     protect_system: str | None
     protect_home: str | None
     private_tmp: str | None
+    fragment_path: str = ""
 
     @property
     def active(self) -> bool:
@@ -104,12 +122,26 @@ class ServiceSandbox:
 
     @property
     def sandboxed(self) -> bool:
-        """``NoNewPrivileges=yes`` plus ``ProtectSystem=strict|full``."""
+        """Strict sandbox: ``NoNewPrivileges=yes`` plus ``ProtectSystem=strict|full``."""
         return self.no_new_privileges == "yes" and self.protect_system in {"strict", "full"}
+
+    @property
+    def sandbox_level(self) -> str:
+        """``strict``, ``partial`` (some hardening, not strict) or ``none``."""
+        if self.sandboxed:
+            return "strict"
+        hardened = (
+            self.no_new_privileges == "yes"
+            or self.protect_system in {"yes", "full", "strict"}
+            or self.protect_home in {"yes", "read-only", "tmpfs"}
+            or self.private_tmp == "yes"
+        )
+        return "partial" if hardened else "none"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         data["sandboxed"] = self.sandboxed
+        data["sandbox_level"] = self.sandbox_level
         return data
 
 
@@ -141,12 +173,20 @@ class HardeningReport:
     def score(self) -> float | None:
         return compute_score(self.checks)
 
+    def category_pass_ratio(self, category: str) -> float | None:
+        """Fraction of evaluated controls in ``category`` that pass; ``None`` if none ran."""
+        evaluated = [c for c in self.checks if c.category == category and c.status != SKIP]
+        if not evaluated:
+            return None
+        return sum(1 for c in evaluated if c.status == PASS) / len(evaluated)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "score": self.score,
             "passed": self.passed,
             "failed": self.failed,
             "skipped": self.skipped,
+            "kernel_pass_ratio": self.category_pass_ratio("kernel"),
             "checks": [c.to_dict() for c in self.checks],
             "sockets": [s.to_dict() for s in self.sockets],
             "services": [s.to_dict() for s in self.services],
@@ -166,6 +206,17 @@ def compute_score(checks: Iterable[CheckResult]) -> float | None:
     return round(100.0 * passed / len(evaluated), 1)
 
 
+def _posix(path: Path) -> str:
+    return path.as_posix()
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
 # --------------------------------------------------------------------------------------
 # Kernel / sysctl
 # --------------------------------------------------------------------------------------
@@ -177,10 +228,11 @@ class SysctlControl:
     expected: str
     accepted: frozenset[str]
     title: str
+    severity: str = "MEDIUM"
 
 
 SYSCTL_CONTROLS: tuple[SysctlControl, ...] = (
-    SysctlControl("kernel.randomize_va_space", "2", frozenset({"2"}), "Full ASLR enabled"),
+    SysctlControl("kernel.randomize_va_space", "2", frozenset({"2"}), "Full ASLR enabled", "HIGH"),
     SysctlControl(
         "kernel.yama.ptrace_scope",
         "1",
@@ -196,24 +248,30 @@ SYSCTL_CONTROLS: tuple[SysctlControl, ...] = (
     ),
     SysctlControl("net.ipv4.tcp_syncookies", "1", frozenset({"1"}), "TCP SYN cookies enabled"),
     SysctlControl(
-        "net.ipv4.conf.all.rp_filter", "1", frozenset({"1"}), "Strict reverse-path filtering"
+        "net.ipv4.conf.all.rp_filter",
+        "1",
+        frozenset({"1"}),
+        "Strict reverse-path filtering",
+        "LOW",
     ),
     SysctlControl("fs.suid_dumpable", "0", frozenset({"0"}), "SUID core dumps disabled"),
 )
 
 
+def sysctl_path(key: str, proc_root: Path) -> Path:
+    return proc_root / "sys" / Path(*key.split("."))
+
+
 def read_sysctl(key: str, proc_root: Path) -> str | None:
     """Read ``key`` from ``<proc_root>/sys``; returns ``None`` if unreadable."""
-    path = proc_root / "sys" / Path(*key.split("."))
-    try:
-        return " ".join(path.read_text(encoding="utf-8").split())
-    except OSError:
-        return None
+    text = _read_text(sysctl_path(key, proc_root))
+    return None if text is None else " ".join(text.split())
 
 
-def check_sysctl(proc_root: Path = Path("/proc")) -> list[CheckResult]:
+def check_sysctl(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
     results: list[CheckResult] = []
     for ctl in SYSCTL_CONTROLS:
+        path = sysctl_path(ctl.key, proc_root)
         actual = read_sysctl(ctl.key, proc_root)
         status = SKIP if actual is None else PASS if actual in ctl.accepted else FAIL
         results.append(
@@ -226,6 +284,10 @@ def check_sysctl(proc_root: Path = Path("/proc")) -> list[CheckResult]:
                 status=status,
                 remediation=f"sysctl -w {ctl.key}={ctl.expected} "
                 f"(persist in /etc/sysctl.d/99-deb-sec-audit.conf)",
+                severity=ctl.severity,
+                evidence=_posix(path) if actual is not None else f"{_posix(path)} unreadable",
+                location=_posix(path),
+                line=1 if actual is not None else 0,
             )
         )
     return results
@@ -255,62 +317,143 @@ SSHD_CANONICAL: dict[str, str] = {
     "clientaliveinterval": "ClientAliveInterval",
 }
 
+SSHD_SEVERITY: dict[str, str] = {
+    "permitrootlogin": "HIGH",
+    "passwordauthentication": "HIGH",
+    "x11forwarding": "LOW",
+    "permitemptypasswords": "CRITICAL",
+    "maxauthtries": "MEDIUM",
+    "clientaliveinterval": "LOW",
+}
+
+#: ``sshd -T`` prints legacy spellings for some values.
+_SSHD_VALUE_ALIASES: dict[str, str] = {"without-password": "prohibit-password"}
+_MAX_INCLUDE_DEPTH = 16
+
+
+@dataclass(frozen=True)
+class SshdDirective:
+    """The winning (first) occurrence of a global sshd keyword."""
+
+    keyword: str
+    value: str
+    path: str
+    line: int
+
+    @property
+    def where(self) -> str:
+        return f"{self.path}:{self.line}"
+
+
+def parse_sshd_directives(path: Path) -> dict[str, SshdDirective]:
+    """Parse effective *global* sshd settings with OpenSSH semantics, keeping provenance.
+
+    * Keywords are case-insensitive and the **first** occurrence wins.
+    * ``Include`` is expanded in place (globs sorted lexically); relative patterns
+      resolve against the main config's directory (``/etc/ssh`` on a real host).
+    * ``Match`` makes the rest of *that file* conditional. As in OpenSSH, global
+      context is restored after an ``Include``d file ends.
+    * A word starting with ``#`` ends the line.
+
+    Returns ``{lowercase keyword: SshdDirective}``. A missing file yields ``{}``.
+    """
+    found: dict[str, SshdDirective] = {}
+    _parse_sshd_file(path, path.parent, found, set(), 0)
+    return found
+
 
 def parse_sshd_config(path: Path) -> dict[str, str]:
-    """Parse effective *global* sshd settings with OpenSSH semantics.
-
-    * Keywords are case-insensitive; the **first** occurrence wins.
-    * ``Include`` directives are expanded in place (globs sorted lexically,
-      relative paths resolved against the main config's directory).
-    * Parsing of global settings stops at the first ``Match`` block.
-
-    Returns a dict keyed by lowercase keyword. A missing file yields ``{}``.
-    """
-    settings: dict[str, str] = {}
-    _parse_sshd_file(path, path.parent, settings, set())
-    return settings
+    """Like :func:`parse_sshd_directives` but returns only ``{keyword: value}``."""
+    return {k: d.value for k, d in parse_sshd_directives(path).items()}
 
 
-def _parse_sshd_file(path: Path, base_dir: Path, settings: dict[str, str], seen: set[Path]) -> bool:
-    """Parse one file; returns ``False`` when a ``Match`` block ended global parsing."""
+def _split_sshd_line(line: str) -> tuple[str, str]:
+    parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
+    keyword = parts[0].lower()
+    value = parts[1].strip() if len(parts) > 1 else ""
+    tokens = value.split()
+    for i, token in enumerate(tokens):
+        if token.startswith("#"):
+            value = " ".join(tokens[:i])
+            break
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        value = value[1:-1]
+    return keyword, value
+
+
+def _parse_sshd_file(
+    path: Path,
+    base_dir: Path,
+    found: dict[str, SshdDirective],
+    seen: set[Path],
+    depth: int,
+) -> None:
+    if depth > _MAX_INCLUDE_DEPTH:
+        return
     try:
         resolved = path.resolve()
     except OSError:
         resolved = path
     if resolved in seen:
-        return True
+        return
     seen.add(resolved)
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return True
+    text = _read_text(path)
+    if text is None:
+        return
 
-    for raw in text.splitlines():
+    for lineno, raw in enumerate(text.splitlines(), start=1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = re.split(r"\s*=\s*|\s+", line, maxsplit=1)
-        keyword = parts[0].lower()
-        value = parts[1].strip() if len(parts) > 1 else ""
+        keyword, value = _split_sshd_line(line)
         if keyword == "match":
-            return False
+            return  # remainder of this file is conditional
         if keyword == "include":
             for pattern in value.split():
                 pattern_path = Path(pattern)
                 if not pattern_path.is_absolute():
                     pattern_path = base_dir / pattern_path
                 for match in sorted(glob.glob(str(pattern_path))):
-                    if not _parse_sshd_file(Path(match), base_dir, settings, seen):
-                        return False
+                    _parse_sshd_file(Path(match), base_dir, found, seen, depth + 1)
             continue
-        if value.startswith('"') and value.endswith('"') and len(value) >= 2:
-            value = value[1:-1]
-        settings.setdefault(keyword, value)
-    return True
+        if keyword not in found:
+            found[keyword] = SshdDirective(keyword, value, _posix(path), lineno)
 
 
-def check_sshd(config_path: Path = Path("/etc/ssh/sshd_config")) -> list[CheckResult]:
-    """Evaluate SSH daemon controls. Skips all controls if the config is absent."""
+def sshd_effective_config(runner: CommandRunner, config_path: Path) -> dict[str, str] | None:
+    """Return ``sshd -T`` output as ``{keyword: value}``.
+
+    ``None`` when ``sshd`` is missing or not permitted (it needs root to read the
+    host keys), in which case callers fall back to static parsing.
+    """
+    for executable in ("sshd", "/usr/sbin/sshd"):
+        result = runner([executable, "-T", "-f", str(config_path)])
+        if result is None:
+            continue
+        if not result.ok:
+            return None
+        values: dict[str, str] = {}
+        for line in result.stdout.splitlines():
+            keyword, _, value = line.strip().partition(" ")
+            if keyword:
+                values.setdefault(keyword.lower(), value.strip())
+        return values or None
+    return None
+
+
+def _sshd_norm(value: str) -> str:
+    lowered = value.strip().lower()
+    return _SSHD_VALUE_ALIASES.get(lowered, lowered)
+
+
+def check_sshd(
+    config_path: Path = DEFAULT_SSHD_CONFIG, *, runner: CommandRunner | None = None
+) -> list[CheckResult]:
+    """Evaluate SSH daemon controls; skipped entirely if the config is absent.
+
+    When ``runner`` is given, ``sshd -T`` (effective configuration) is preferred
+    and the static first-match-wins parse supplies file:line provenance.
+    """
     if not config_path.is_file():
         return [
             CheckResult(
@@ -321,17 +464,39 @@ def check_sshd(config_path: Path = Path("/etc/ssh/sshd_config")) -> list[CheckRe
                 actual=None,
                 status=SKIP,
                 remediation="sshd_config not found (OpenSSH server not installed?)",
+                severity=SSHD_SEVERITY[k],
+                evidence=f"{_posix(config_path)} not found",
             )
             for k in SSHD_DEFAULTS
         ]
 
-    cfg = parse_sshd_config(config_path)
+    directives = parse_sshd_directives(config_path)
+    effective = sshd_effective_config(runner, config_path) if runner is not None else None
     results: list[CheckResult] = []
-    for key in SSHD_DEFAULTS:
-        explicit = key in cfg
-        value = cfg.get(key, SSHD_DEFAULTS[key])
-        ok = _ssh_value_ok(key, value)
-        actual = value if explicit else f"{value} (default)"
+    for key, default in SSHD_DEFAULTS.items():
+        directive = directives.get(key)
+        if effective is not None and key in effective:
+            value = _sshd_norm(effective[key])
+            if directive is None:
+                actual = f"{value} (default)"
+                evidence = "sshd -T (effective); keyword not set, OpenSSH default"
+            elif _sshd_norm(directive.value) == value:
+                actual = directive.value
+                evidence = f"sshd -T (effective); set at {directive.where}"
+            else:
+                actual = value
+                evidence = (
+                    f"sshd -T (effective); static parse found {directive.value!r} "
+                    f"at {directive.where}"
+                )
+        elif directive is not None:
+            value = directive.value
+            actual = value
+            evidence = directive.where
+        else:
+            value = default
+            actual = f"{value} (default)"
+            evidence = "keyword not set; OpenSSH compiled-in default"
         canonical = SSHD_CANONICAL[key]
         results.append(
             CheckResult(
@@ -340,8 +505,12 @@ def check_sshd(config_path: Path = Path("/etc/ssh/sshd_config")) -> list[CheckRe
                 title=f"sshd {canonical}",
                 expected=_ssh_expected(key),
                 actual=actual,
-                status=PASS if ok else FAIL,
+                status=PASS if _ssh_value_ok(key, value) else FAIL,
                 remediation=f"Set '{canonical} {_ssh_fix_value(key)}' in sshd_config",
+                severity=SSHD_SEVERITY[key],
+                evidence=evidence,
+                location=directive.path if directive else _posix(config_path),
+                line=directive.line if directive else 0,
             )
         )
     return results
@@ -389,7 +558,7 @@ def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
     if ufw is not None and ufw.ok:
         first = ufw.stdout.strip().splitlines()[0] if ufw.stdout.strip() else ""
         if re.search(r"^Status:\s*active\b", ufw.stdout, re.MULTILINE):
-            return _fw_result(PASS, "ufw: active")
+            return _fw_result(PASS, "ufw: active", "/etc/ufw/ufw.conf")
         evidence.append(f"ufw: {first.split(':', 1)[-1].strip() or 'unknown'}")
     elif ufw is not None:
         evidence.append("ufw: unreadable (needs root?)")
@@ -397,19 +566,20 @@ def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
     nft = runner(["nft", "list", "ruleset"])
     if nft is not None and nft.ok:
         if re.search(r"\bhook\s+(input|prerouting)\b", nft.stdout):
-            return _fw_result(PASS, "nftables: input hook present")
+            return _fw_result(PASS, "nftables: input hook present", "/etc/nftables.conf")
         evidence.append("nftables: no input chains")
     elif nft is not None:
         evidence.append("nftables: unreadable (needs root?)")
 
+    location = "/etc/ufw/ufw.conf" if ufw is not None else "/etc/nftables.conf"
     if ufw is None and nft is None:
-        return _fw_result(SKIP, None)
+        return _fw_result(SKIP, None, "")
     if all("unreadable" in e for e in evidence):
-        return _fw_result(SKIP, "; ".join(evidence))
-    return _fw_result(FAIL, "; ".join(evidence) or "inactive")
+        return _fw_result(SKIP, "; ".join(evidence), location)
+    return _fw_result(FAIL, "; ".join(evidence) or "inactive", location)
 
 
-def _fw_result(status: str, actual: str | None) -> CheckResult:
+def _fw_result(status: str, actual: str | None, location: str) -> CheckResult:
     return CheckResult(
         control_id="firewall.active",
         category="firewall",
@@ -418,6 +588,9 @@ def _fw_result(status: str, actual: str | None) -> CheckResult:
         actual=actual,
         status=status,
         remediation="ufw default deny incoming && ufw allow OpenSSH && ufw enable",
+        severity="HIGH",
+        evidence=actual or "neither ufw nor nft is installed",
+        location=location,
     )
 
 
@@ -519,6 +692,8 @@ def check_suid(
                 expected="0 unexpected",
                 actual=None,
                 status=SKIP,
+                severity="HIGH",
+                evidence="no scannable binary directories",
             ),
             [],
         )
@@ -533,9 +708,490 @@ def check_suid(
             status=PASS if not unexpected else FAIL,
             remediation="Review each binary; remove the bit with 'chmod u-s,g-s <path>' "
             "or 'dpkg-statoverride' if not required",
+            severity="HIGH",
+            evidence="scanned " + ", ".join(str(d) for d in existing),
+            location=unexpected[0] if unexpected else "",
         ),
         unexpected,
     )
+
+
+# --------------------------------------------------------------------------------------
+# AppArmor (mandatory access control)
+# --------------------------------------------------------------------------------------
+
+APPARMOR_ENABLED_PATH = Path("module/apparmor/parameters/enabled")
+APPARMOR_PROFILES_PATH = Path("kernel/security/apparmor/profiles")
+_AA_PROFILE_RE = re.compile(r"^(?P<name>.+) \((?P<mode>[A-Za-z-]+)\)$")
+_AA_STATUS_RE = re.compile(r"^\s*(\d+) profiles are in ([a-z-]+) mode", re.MULTILINE)
+
+
+def parse_apparmor_profiles(text: str) -> dict[str, int]:
+    """Count loaded profiles per mode from ``/sys/kernel/security/apparmor/profiles``."""
+    counts: dict[str, int] = {}
+    for line in text.splitlines():
+        match = _AA_PROFILE_RE.match(line.strip())
+        if match:
+            mode = match.group("mode").lower()
+            counts[mode] = counts.get(mode, 0) + 1
+    return counts
+
+
+def parse_aa_status(text: str) -> dict[str, int] | None:
+    """Count profiles per mode from ``aa-status --json`` or plain ``aa-status`` output."""
+    text = text.strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return None
+        profiles = data.get("profiles") if isinstance(data, dict) else None
+        if not isinstance(profiles, dict):
+            return None
+        counts: dict[str, int] = {}
+        for mode in profiles.values():
+            key = str(mode).lower()
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+    matches = _AA_STATUS_RE.findall(text)
+    if not matches:
+        return None
+    return {mode: int(count) for count, mode in matches}
+
+
+def _apparmor_profiles(
+    sys_root: Path, runner: CommandRunner | None
+) -> tuple[dict[str, int] | None, str]:
+    path = sys_root / APPARMOR_PROFILES_PATH
+    text = _read_text(path)
+    if text is not None:
+        return parse_apparmor_profiles(text), _posix(path)
+    if runner is not None and sys_root == DEFAULT_SYS:
+        for args in (["aa-status", "--json"], ["aa-status"]):
+            result = runner(args)
+            if result is not None and result.ok:
+                counts = parse_aa_status(result.stdout)
+                if counts is not None:
+                    return counts, " ".join(args)
+    return None, f"{_posix(path)} unreadable (run as root)"
+
+
+def check_apparmor(
+    sys_root: Path = DEFAULT_SYS, runner: CommandRunner | None = run_command
+) -> list[CheckResult]:
+    """AppArmor must be enabled and its loaded profiles must enforce (none in complain).
+
+    ``aa-status`` is only consulted for the live ``/sys`` tree, never for fixtures.
+    """
+    enabled_path = sys_root / APPARMOR_ENABLED_PATH
+    profiles_path = sys_root / APPARMOR_PROFILES_PATH
+    enabled_remediation = (
+        "apt-get install apparmor apparmor-utils && systemctl enable --now apparmor; "
+        "keep 'apparmor=1 security=apparmor' on the kernel command line"
+    )
+    enforce_remediation = (
+        "Load profiles and switch complain-mode profiles to enforce: "
+        "aa-enforce /etc/apparmor.d/<profile>"
+    )
+    enabled_title = "AppArmor LSM enabled"
+    enforce_title = "AppArmor profiles enforce (none in complain mode)"
+    enforce_expected = ">= 1 enforce, 0 complain"
+
+    def enforce_result(status: str, actual: str | None, evidence: str) -> CheckResult:
+        return CheckResult(
+            control_id="apparmor.enforce",
+            category="apparmor",
+            title=enforce_title,
+            expected=enforce_expected,
+            actual=actual,
+            status=status,
+            remediation=enforce_remediation,
+            severity="MEDIUM",
+            evidence=evidence,
+            location=_posix(profiles_path),
+        )
+
+    if not (sys_root / "module").is_dir():
+        reason = f"{_posix(sys_root / 'module')} not available (no sysfs)"
+        return [
+            CheckResult(
+                control_id="apparmor.enabled",
+                category="apparmor",
+                title=enabled_title,
+                expected="Y",
+                actual=None,
+                status=SKIP,
+                remediation=enabled_remediation,
+                severity="HIGH",
+                evidence=reason,
+            ),
+            enforce_result(SKIP, None, reason),
+        ]
+
+    raw = _read_text(enabled_path)
+    enabled = raw is not None and raw.strip().upper() in {"Y", "1"}
+    results = [
+        CheckResult(
+            control_id="apparmor.enabled",
+            category="apparmor",
+            title=enabled_title,
+            expected="Y",
+            actual="not loaded" if raw is None else raw.strip(),
+            status=PASS if enabled else FAIL,
+            remediation=enabled_remediation,
+            severity="HIGH",
+            evidence=_posix(enabled_path)
+            if raw is not None
+            else f"{_posix(enabled_path)} missing (AppArmor not built in or not loaded)",
+            location=_posix(enabled_path),
+            line=1 if raw is not None else 0,
+        )
+    ]
+
+    if not enabled:
+        results.append(
+            enforce_result(
+                FAIL, "AppArmor not enabled", "AppArmor LSM is disabled, so no profile can enforce"
+            )
+        )
+        return results
+
+    counts, source = _apparmor_profiles(sys_root, runner)
+    if counts is None:
+        results.append(enforce_result(SKIP, None, source))
+        return results
+    n_enforce = counts.get("enforce", 0)
+    n_complain = counts.get("complain", 0)
+    n_other = sum(counts.values()) - n_enforce - n_complain
+    results.append(
+        enforce_result(
+            PASS if n_enforce >= 1 and n_complain == 0 else FAIL,
+            f"{n_complain} in complain mode" if n_enforce else "no profiles in enforce mode",
+            f"{n_enforce} enforce / {n_complain} complain / {n_other} other ({source})",
+        )
+    )
+    return results
+
+
+# --------------------------------------------------------------------------------------
+# Unattended security upgrades (APT)
+# --------------------------------------------------------------------------------------
+
+APT_UPDATE_KEY = "APT::Periodic::Update-Package-Lists"
+APT_UNATTENDED_KEY = "APT::Periodic::Unattended-Upgrade"
+_APT_PART_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+
+
+@dataclass(frozen=True)
+class AptSetting:
+    key: str
+    value: str
+    path: str
+    line: int
+
+    @property
+    def where(self) -> str:
+        return f"{self.path}:{self.line}"
+
+
+def _apt_tokens(text: str) -> list[tuple[str, int]]:
+    """Tokenise apt.conf syntax: quoted strings, ``{ } ;`` and bare words.
+
+    Strips ``//`` and ``/* */`` comments and ``#`` lines (comments and the
+    ``#include``/``#clear`` directives, which are not evaluated).
+    """
+    tokens: list[tuple[str, int]] = []
+    in_block = False
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not in_block and line.lstrip().startswith("#"):
+            continue
+        i, n = 0, len(line)
+        while i < n:
+            if in_block:
+                end = line.find("*/", i)
+                if end < 0:
+                    break
+                in_block, i = False, end + 2
+                continue
+            ch = line[i]
+            if ch.isspace():
+                i += 1
+            elif line.startswith("//", i):
+                break
+            elif line.startswith("/*", i):
+                in_block, i = True, i + 2
+            elif ch == '"':
+                end = line.find('"', i + 1)
+                end = n - 1 if end < 0 else end
+                tokens.append((line[i : end + 1], lineno))
+                i = end + 1
+            elif ch in "{};":
+                tokens.append((ch, lineno))
+                i += 1
+            else:
+                j = i
+                while j < n and not line[j].isspace() and line[j] not in '{};"':
+                    if line.startswith("//", j) or line.startswith("/*", j):
+                        break
+                    j += 1
+                tokens.append((line[i:j], lineno))
+                i = j
+    return tokens
+
+
+def parse_apt_conf(text: str, path: str = "") -> list[AptSetting]:
+    """Parse apt.conf syntax (flat ``A::B "v";`` and nested ``A { B "v"; };`` scopes)."""
+    tokens = _apt_tokens(text)
+    settings: list[AptSetting] = []
+    scope: list[str] = []
+    i = 0
+    while i < len(tokens):
+        token, lineno = tokens[i]
+        if token == "}":
+            if scope:
+                scope.pop()
+            i += 1
+            continue
+        if token in ("{", ";") or token.startswith('"'):
+            i += 1  # stray punctuation or an anonymous list element
+            continue
+        following = tokens[i + 1][0] if i + 1 < len(tokens) else ";"
+        if following == "{":
+            scope.append(token)
+            i += 2
+            continue
+        if following.startswith('"'):
+            value = following[1:-1] if following.endswith('"') else following[1:]
+            settings.append(AptSetting("::".join([*scope, token]), value, path, lineno))
+            i += 2
+            continue
+        i += 1
+    return settings
+
+
+def apt_conf_files(apt_dir: Path) -> list[Path]:
+    """Files APT reads, in order: ``apt.conf.d`` parts (sorted) then ``apt.conf``.
+
+    Parts are used only if their name is ``[A-Za-z0-9_.-]+`` with no extension
+    or a ``.conf`` extension, matching APT's own filter.
+    """
+    files: list[Path] = []
+    parts_dir = apt_dir / "apt.conf.d"
+    if parts_dir.is_dir():
+        for part in sorted(parts_dir.iterdir(), key=lambda p: p.name):
+            name = part.name
+            if not part.is_file() or not _APT_PART_NAME_RE.match(name):
+                continue
+            if "." in name and not name.endswith(".conf"):
+                continue
+            files.append(part)
+    main = apt_dir / "apt.conf"
+    if main.is_file():
+        files.append(main)
+    return files
+
+
+def effective_apt_settings(apt_dir: Path) -> dict[str, AptSetting]:
+    """Evaluate APT configuration files with **last-value-wins** semantics.
+
+    Keys are case-insensitive and returned lowercased.
+    """
+    effective: dict[str, AptSetting] = {}
+    for path in apt_conf_files(apt_dir):
+        text = _read_text(path)
+        if text is None:
+            continue
+        for setting in parse_apt_conf(text, _posix(path)):
+            effective[setting.key.lower()] = setting
+    return effective
+
+
+def apt_config_dump(runner: CommandRunner) -> dict[str, str] | None:
+    """Effective APT configuration from ``apt-config dump`` (lowercased keys)."""
+    result = runner(["apt-config", "dump"])
+    if result is None or not result.ok:
+        return None
+    values: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        match = re.match(r'^(\S+)\s+"(.*)";\s*$', line)
+        if match:
+            values[match.group(1).lower()] = match.group(2)
+    return values
+
+
+def check_unattended_upgrades(
+    apt_dir: Path = DEFAULT_APT_DIR,
+    runner: CommandRunner | None = run_command,
+    unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
+) -> list[CheckResult]:
+    """Automatic security updates: both APT::Periodic keys must be ``"1"`` (daily).
+
+    Uses ``apt-config dump`` for the live ``/etc/apt`` (authoritative effective
+    value) and the last-wins file parser otherwise; the parser always supplies
+    the file:line that set the value.
+    """
+    specs = (
+        (
+            APT_UPDATE_KEY,
+            "apt.update-package-lists",
+            "APT package lists refreshed daily",
+            "MEDIUM",
+        ),
+        (
+            APT_UNATTENDED_KEY,
+            "apt.unattended-upgrade",
+            "Unattended security upgrades enabled",
+            "HIGH",
+        ),
+    )
+    remediation = (
+        "apt-get install unattended-upgrades and set "
+        f'{APT_UPDATE_KEY} "1"; {APT_UNATTENDED_KEY} "1"; in /etc/apt/apt.conf.d/'
+    )
+    if not apt_dir.is_dir():
+        reason = f"{_posix(apt_dir)} not found (not an APT-based system)"
+        return [
+            CheckResult(
+                control_id=control_id,
+                category="patching",
+                title=title,
+                expected="1",
+                actual=None,
+                status=SKIP,
+                remediation=remediation,
+                severity=severity,
+                evidence=reason,
+            )
+            for _, control_id, title, severity in specs
+        ]
+
+    parsed = effective_apt_settings(apt_dir)
+    dump = apt_config_dump(runner) if runner is not None and apt_dir == DEFAULT_APT_DIR else None
+    results: list[CheckResult] = []
+    for key, control_id, title, severity in specs:
+        setting = parsed.get(key.lower())
+        if dump is not None:
+            value = dump.get(key.lower())
+            evidence = "apt-config dump"
+            if setting is not None and setting.value == value:
+                evidence += f"; set at {setting.where}"
+        else:
+            value = setting.value if setting is not None else None
+            evidence = (
+                setting.where
+                if setting is not None
+                else f"not set in {_posix(apt_dir / 'apt.conf.d')}"
+            )
+        enabled = value is not None and value.strip() == "1"
+        actual = "unset (APT default 0)" if value is None else value
+        if enabled and key == APT_UNATTENDED_KEY and not unattended_bin.exists():
+            enabled = False
+            actual = f"{value} (unattended-upgrades not installed)"
+            evidence += f"; {_posix(unattended_bin)} missing"
+        results.append(
+            CheckResult(
+                control_id=control_id,
+                category="patching",
+                title=title,
+                expected="1",
+                actual=actual,
+                status=PASS if enabled else FAIL,
+                remediation=remediation,
+                severity=severity,
+                evidence=evidence,
+                location=setting.path
+                if setting is not None
+                else _posix(apt_dir / "apt.conf.d" / "20auto-upgrades"),
+                line=setting.line if setting is not None else 0,
+            )
+        )
+    return results
+
+
+# --------------------------------------------------------------------------------------
+# Mount hardening
+# --------------------------------------------------------------------------------------
+
+MOUNT_TARGETS: tuple[str, ...] = ("/tmp", "/dev/shm")
+MOUNT_OPTIONS: tuple[str, ...] = ("nodev", "nosuid", "noexec")
+_MOUNT_SEVERITY = {"nodev": "LOW", "nosuid": "MEDIUM", "noexec": "MEDIUM"}
+_MOUNT_REMEDIATION = {
+    "/tmp": "Mount /tmp as a separate tmpfs, e.g. /etc/fstab: "
+    "'tmpfs /tmp tmpfs defaults,rw,nosuid,nodev,noexec,relatime,size=2G 0 0'",
+    "/dev/shm": "Add 'tmpfs /dev/shm tmpfs defaults,rw,nosuid,nodev,noexec,relatime 0 0' "
+    "to /etc/fstab, then 'mount -o remount /dev/shm'",
+}
+
+
+@dataclass(frozen=True)
+class MountEntry:
+    device: str
+    mountpoint: str
+    fstype: str
+    options: tuple[str, ...]
+    line: int
+
+
+def _unescape_mount(field_value: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field_value)
+
+
+def parse_proc_mounts(text: str) -> dict[str, MountEntry]:
+    """Parse ``/proc/mounts``; the last entry for a mountpoint is the visible one."""
+    mounts: dict[str, MountEntry] = {}
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        mountpoint = _unescape_mount(parts[1])
+        mounts[mountpoint] = MountEntry(
+            device=_unescape_mount(parts[0]),
+            mountpoint=mountpoint,
+            fstype=parts[2],
+            options=tuple(parts[3].split(",")),
+            line=lineno,
+        )
+    return mounts
+
+
+def check_mounts(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
+    """``/tmp`` and ``/dev/shm`` must be separate mounts with nodev, nosuid and noexec."""
+    path = proc_root / "mounts"
+    text = _read_text(path)
+    results: list[CheckResult] = []
+    mounts = parse_proc_mounts(text) if text is not None else {}
+    for target in MOUNT_TARGETS:
+        entry = mounts.get(target)
+        for option in MOUNT_OPTIONS:
+            if text is None:
+                status, actual = SKIP, None
+                evidence = f"{_posix(path)} unreadable"
+            elif entry is None:
+                status, actual = FAIL, "not a separate mount"
+                evidence = f"{_posix(path)}: no entry for {target}"
+            else:
+                present = option in entry.options
+                status, actual = (PASS, "set") if present else (FAIL, "missing")
+                evidence = (
+                    f"{_posix(path)}:{entry.line}: {entry.device} {target} {entry.fstype} "
+                    f"{','.join(entry.options)}"
+                )
+            results.append(
+                CheckResult(
+                    control_id=f"mount.{target}.{option}",
+                    category="filesystem",
+                    title=f"{target} mounted with {option}",
+                    expected="set",
+                    actual=actual,
+                    status=status,
+                    remediation=_MOUNT_REMEDIATION[target],
+                    severity=_MOUNT_SEVERITY[option],
+                    evidence=evidence,
+                    location=_posix(path),
+                    line=entry.line if entry is not None else 0,
+                )
+            )
+    return results
 
 
 # --------------------------------------------------------------------------------------
@@ -605,6 +1261,7 @@ _SYSTEMD_PROPS = (
     "LoadState",
     "ActiveState",
     "MainPID",
+    "FragmentPath",
     "NoNewPrivileges",
     "ProtectSystem",
     "ProtectHome",
@@ -629,6 +1286,7 @@ def parse_systemctl_show(unit: str, text: str) -> ServiceSandbox:
         protect_system=props.get("ProtectSystem"),
         protect_home=props.get("ProtectHome"),
         private_tmp=props.get("PrivateTmp"),
+        fragment_path=props.get("FragmentPath", ""),
     )
 
 
@@ -657,12 +1315,18 @@ def check_services(services: Sequence[ServiceSandbox]) -> list[CheckResult]:
     results: list[CheckResult] = []
     for svc in services:
         specs = (
-            ("NoNewPrivileges", svc.no_new_privileges, {"yes"}, "yes"),
-            ("ProtectSystem", svc.protect_system, {"strict", "full"}, "strict|full"),
-            ("ProtectHome", svc.protect_home, {"yes", "read-only", "tmpfs"}, "yes|read-only"),
-            ("PrivateTmp", svc.private_tmp, {"yes"}, "yes"),
+            ("NoNewPrivileges", svc.no_new_privileges, {"yes"}, "yes", "MEDIUM"),
+            ("ProtectSystem", svc.protect_system, {"strict", "full"}, "strict|full", "MEDIUM"),
+            (
+                "ProtectHome",
+                svc.protect_home,
+                {"yes", "read-only", "tmpfs"},
+                "yes|read-only",
+                "LOW",
+            ),
+            ("PrivateTmp", svc.private_tmp, {"yes"}, "yes", "LOW"),
         )
-        for prop, actual, accepted, expected in specs:
+        for prop, actual, accepted, expected, severity in specs:
             results.append(
                 CheckResult(
                     control_id=f"systemd.{svc.unit}.{prop}",
@@ -673,6 +1337,9 @@ def check_services(services: Sequence[ServiceSandbox]) -> list[CheckResult]:
                     status=PASS if actual in accepted else FAIL,
                     remediation=f"systemctl edit {svc.unit} -> [Service] "
                     f"{prop}={expected.split('|')[0]}",
+                    severity=severity,
+                    evidence=f"systemctl show {svc.unit}",
+                    location=svc.fragment_path,
                 )
             )
     return results
@@ -685,20 +1352,40 @@ def check_services(services: Sequence[ServiceSandbox]) -> list[CheckResult]:
 
 def run_hardening_audit(
     *,
-    proc_root: Path = Path("/proc"),
-    sshd_config: Path = Path("/etc/ssh/sshd_config"),
+    proc_root: Path = DEFAULT_PROC,
+    sys_root: Path = DEFAULT_SYS,
+    sshd_config: Path = DEFAULT_SSHD_CONFIG,
+    apt_dir: Path = DEFAULT_APT_DIR,
+    unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
     suid_dirs: Sequence[str | Path] = SUID_SCAN_DIRS,
     runner: CommandRunner = run_command,
+    use_sshd_t: bool = True,
 ) -> HardeningReport:
     """Run every hardening check; never raises on missing files or binaries."""
     report = HardeningReport()
     report.checks.extend(check_sysctl(proc_root))
-    report.checks.extend(check_sshd(sshd_config))
+
+    ssh_checks = check_sshd(sshd_config, runner=runner if use_sshd_t else None)
+    report.checks.extend(ssh_checks)
+    if (
+        use_sshd_t
+        and sshd_config.is_file()
+        and not any(c.evidence.startswith("sshd -T") for c in ssh_checks)
+    ):
+        report.notes.append(
+            "sshd -T unavailable or not permitted (run as root for the effective config); "
+            "SSH evaluated by static first-match-wins parsing"
+        )
+
     report.checks.append(check_firewall(runner))
 
     suid_check, unexpected = check_suid(suid_dirs)
     report.checks.append(suid_check)
     report.unexpected_suid = unexpected
+
+    report.checks.extend(check_apparmor(sys_root, runner))
+    report.checks.extend(check_unattended_upgrades(apt_dir, runner, unattended_bin))
+    report.checks.extend(check_mounts(proc_root))
 
     sockets = collect_sockets(runner)
     if sockets is None:
@@ -716,5 +1403,5 @@ def run_hardening_audit(
         report.checks.extend(check_services(services))
 
     if all(c.status == SKIP for c in report.checks if c.category == "kernel"):
-        report.notes.append(f"{proc_root / 'sys'} unreadable: kernel controls skipped")
+        report.notes.append(f"{_posix(proc_root / 'sys')} unreadable: kernel controls skipped")
     return report

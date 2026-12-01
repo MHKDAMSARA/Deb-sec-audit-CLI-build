@@ -1,7 +1,11 @@
 """Distro-aware CVE scanner backed by the OSV.dev API and a local SQLite cache.
 
-Packages are queried by their **source** package name and version, because the
-Debian and Ubuntu OSV ecosystems publish advisories against source packages.
+Debian and Ubuntu publish advisories against **source** packages, so every
+installed binary package is resolved to its canonical source name/version
+(``${source:Package}``/``${source:Version}``) before querying OSV, falling back
+to the binary name/version only when dpkg reports no source. Advisories are then
+attached back to every binary package built from that source, de-duplicated per
+binary package, so distro backports are never missed or double-counted.
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,10 +30,22 @@ from deb_sec_audit._utils import CommandRunner, run_command
 OSV_API = "https://api.osv.dev/v1"
 BATCH_SIZE = 100
 CACHE_TTL_SECONDS = 24 * 60 * 60
-DPKG_FORMAT = "${Package}\\t${Version}\\t${Status}\\t${source:Package}\\t${source:Version}\\n"
+CACHE_SCHEMA_VERSION = 2
+DPKG_FORMAT = "${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\t${Status}\\n"
 
 SEVERITY_ORDER: dict[str, int] = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+#: Numeric stand-in for a severity label: the midpoint of its CVSS v3 band.
+BAND_MIDPOINT: dict[str, float] = {
+    "LOW": 2.0,
+    "MEDIUM": 5.5,
+    "HIGH": 8.0,
+    "CRITICAL": 9.5,
+    "UNKNOWN": 5.5,
+}
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
+_DPKG_STATUS_RE = re.compile(r"^(unknown|install|hold|deinstall|purge) (ok|reinstreq) [a-z-]+$")
+#: dpkg "want" states whose packages are present on disk when installed.
+_INSTALLED_WANTS = frozenset({"install", "hold"})
 
 Clock = Callable[[], float]
 
@@ -40,24 +56,62 @@ Clock = Callable[[], float]
 
 @dataclass(frozen=True)
 class InstalledPackage:
+    """An installed binary package and the source package it was built from."""
+
     name: str
     version: str
-    source: str
-    source_version: str
+    source: str = ""
+    source_version: str = ""
+
+    @property
+    def osv_name(self) -> str:
+        """Name queried in OSV: the source package, else the binary package."""
+        return self.source or self.name
+
+    @property
+    def osv_version(self) -> str:
+        return self.source_version or self.version
+
+    @property
+    def resolution(self) -> str:
+        """``source`` when dpkg reported a source package, else ``binary`` (fallback)."""
+        return "source" if self.source else "binary"
 
 
 @dataclass(frozen=True)
 class Vulnerability:
+    """A normalised OSV advisory.
+
+    ``severity_source`` records where the label came from (``distro``, ``cvss``,
+    ``database``, ``inherited`` or ``none``). ``score`` is set only when the label
+    was derived from a numeric CVSS v3 score; otherwise :attr:`base_score` uses the
+    label's band midpoint, so the number and the label always agree.
+    """
+
     id: str
     severity: str = "UNKNOWN"
     cves: tuple[str, ...] = ()
     summary: str = ""
     modified: str = ""
+    severity_source: str = "none"
+    score: float | None = None
+    cvss_score: float | None = None
+
+    @property
+    def base_score(self) -> float:
+        return self.score if self.score is not None else BAND_MIDPOINT[self.severity]
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["cves"] = list(self.cves)
-        return data
+        return {
+            "id": self.id,
+            "severity": self.severity,
+            "severity_source": self.severity_source,
+            "base_score": self.base_score,
+            "cvss_score": self.cvss_score,
+            "cves": list(self.cves),
+            "summary": self.summary,
+            "modified": self.modified,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Vulnerability:
@@ -67,22 +121,34 @@ class Vulnerability:
             cves=tuple(data.get("cves", ())),
             summary=str(data.get("summary", "")),
             modified=str(data.get("modified", "")),
+            severity_source=str(data.get("severity_source", "none")),
+            score=data.get("score"),
+            cvss_score=data.get("cvss_score"),
         )
 
 
 @dataclass(frozen=True)
 class PackageFinding:
+    """Advisories affecting one installed binary package (deduplicated by ID)."""
+
     package: str
     version: str
     source: str
     source_version: str
     vulnerabilities: tuple[Vulnerability, ...]
+    resolution: str = "source"
 
     @property
     def max_severity(self) -> str:
         if not self.vulnerabilities:
             return "UNKNOWN"
         return max((v.severity for v in self.vulnerabilities), key=SEVERITY_ORDER.__getitem__)
+
+    @property
+    def base_score(self) -> float:
+        """``S_base``: highest base score among *rated* advisories (5.5 if none are rated)."""
+        rated = [v.base_score for v in self.vulnerabilities if v.severity != "UNKNOWN"]
+        return max(rated) if rated else BAND_MIDPOINT["UNKNOWN"]
 
     @property
     def cves(self) -> list[str]:
@@ -94,7 +160,9 @@ class PackageFinding:
             "version": self.version,
             "source": self.source,
             "source_version": self.source_version,
+            "resolution": self.resolution,
             "max_severity": self.max_severity,
+            "base_score": self.base_score,
             "cves": self.cves,
             "vulnerabilities": [v.to_dict() for v in self.vulnerabilities],
         }
@@ -110,10 +178,17 @@ class CVEScanResult:
     uncached: int = 0
     offline: bool = False
     errors: list[str] = field(default_factory=list)
+    resolution_counts: dict[str, int] = field(default_factory=dict)
 
     @property
     def vulnerability_count(self) -> int:
+        """Advisory/package pairs (each advisory counted once per binary package)."""
         return sum(len(f.vulnerabilities) for f in self.findings)
+
+    @property
+    def unique_cves(self) -> int:
+        """Distinct CVE identifiers across the host."""
+        return len({c for f in self.findings for c in f.cves})
 
     def severity_counts(self) -> dict[str, int]:
         counts = dict.fromkeys(SEVERITY_ORDER, 0)
@@ -126,8 +201,10 @@ class CVEScanResult:
         return {
             "ecosystem": self.ecosystem,
             "packages_scanned": self.packages_scanned,
+            "resolution_counts": dict(self.resolution_counts),
             "vulnerable_packages": len(self.findings),
             "vulnerability_count": self.vulnerability_count,
+            "unique_cves": self.unique_cves,
             "severity_counts": self.severity_counts(),
             "cache_hits": self.cache_hits,
             "cache_misses": self.cache_misses,
@@ -187,21 +264,32 @@ def detect_ecosystem(os_release: dict[str, str]) -> str | None:
 
 
 def parse_dpkg_output(text: str) -> list[InstalledPackage]:
-    """Parse ``dpkg-query`` output, keeping only ``install ok installed`` rows.
+    """Parse tab-separated ``dpkg-query`` output into installed packages.
 
-    Accepts the 3-column format (Package, Version, Status) and the extended
-    5-column format that appends ``source:Package`` and ``source:Version``.
+    The status column is located by content, so the v0.2 layout
+    (``Package Version source:Package source:Version Status``), the v0.1 layout
+    (``Package Version Status source:Package source:Version``) and the plain
+    3-column layout (``Package Version Status``) are all accepted. Rows whose
+    status is ``install ok installed`` or ``hold ok installed`` are kept (held
+    packages are installed and are the likeliest to miss security updates).
     """
     packages: dict[str, InstalledPackage] = {}
     for line in text.splitlines():
-        cols = line.split("\t")
+        cols = [c.strip() for c in line.split("\t")]
         if len(cols) < 3:
             continue
-        name, version, status = cols[0].strip(), cols[1].strip(), cols[2].strip()
-        if status != "install ok installed" or not name or not version:
+        status_idx = next((i for i, c in enumerate(cols) if _DPKG_STATUS_RE.match(c)), None)
+        if status_idx is None or status_idx < 2:
             continue
-        source = cols[3].strip() if len(cols) > 3 and cols[3].strip() else name
-        source_version = cols[4].strip() if len(cols) > 4 and cols[4].strip() else version
+        want, error_flag, state = cols[status_idx].split()
+        if want not in _INSTALLED_WANTS or error_flag != "ok" or state != "installed":
+            continue
+        name, version = cols[0], cols[1]
+        if not name or not version:
+            continue
+        extra = [c for i, c in enumerate(cols) if i >= 2 and i != status_idx]
+        source = extra[0] if extra else ""
+        source_version = extra[1] if len(extra) > 1 else ""
         packages[name] = InstalledPackage(name, version, source, source_version)
     return [packages[k] for k in sorted(packages)]
 
@@ -291,14 +379,27 @@ def normalize_label(label: str) -> str | None:
     return _LABELS.get(cleaned)
 
 
-def extract_severity(record: dict[str, Any]) -> str:
-    """Deterministic severity: distro rating > CVSS v3 > database_specific > UNKNOWN."""
-    severities = record.get("severity") or []
-    for entry in severities:
+def _best_cvss3(record: dict[str, Any]) -> float | None:
+    best: float | None = None
+    for entry in record.get("severity") or []:
+        if str(entry.get("type", "")).upper().startswith("CVSS_V3"):
+            score = cvss3_base_score(str(entry.get("score", "")))
+            if score is not None and score > 0 and (best is None or score > best):
+                best = score
+    return best
+
+
+def extract_severity_details(record: dict[str, Any]) -> tuple[str, str, float | None]:
+    """Return ``(label, source, best_cvss3)`` using a fixed precedence.
+
+    distro rating (Ubuntu priority / Debian urgency) > CVSS v3 > database_specific.
+    """
+    cvss = _best_cvss3(record)
+    for entry in record.get("severity") or []:
         if str(entry.get("type", "")).lower() == "ubuntu":
             label = normalize_label(str(entry.get("score", "")))
             if label:
-                return label
+                return label, "distro", cvss
     for affected in record.get("affected") or []:
         for block in ("ecosystem_specific", "database_specific"):
             specific = affected.get(block) or {}
@@ -306,21 +407,20 @@ def extract_severity(record: dict[str, Any]) -> str:
                 if isinstance(specific.get(key), str):
                     label = normalize_label(specific[key])
                     if label:
-                        return label
-    best: float | None = None
-    for entry in severities:
-        if str(entry.get("type", "")).upper().startswith("CVSS_V3"):
-            score = cvss3_base_score(str(entry.get("score", "")))
-            if score is not None and (best is None or score > best):
-                best = score
-    if best is not None:
-        return score_to_severity(best)
+                        return label, "distro", cvss
+    if cvss is not None:
+        return score_to_severity(cvss), "cvss", cvss
     db_specific = record.get("database_specific") or {}
     if isinstance(db_specific.get("severity"), str):
         label = normalize_label(db_specific["severity"])
         if label:
-            return label
-    return "UNKNOWN"
+            return label, "database", cvss
+    return "UNKNOWN", "none", cvss
+
+
+def extract_severity(record: dict[str, Any]) -> str:
+    """Deterministic severity label: distro rating > CVSS v3 > database_specific."""
+    return extract_severity_details(record)[0]
 
 
 def normalize_vulnerability(record: dict[str, Any]) -> Vulnerability:
@@ -331,13 +431,48 @@ def normalize_vulnerability(record: dict[str, Any]) -> Vulnerability:
     if not summary:
         details = str(record.get("details") or "").strip()
         summary = details.splitlines()[0] if details else ""
+    label, source, cvss = extract_severity_details(record)
     return Vulnerability(
         id=vuln_id,
-        severity=extract_severity(record),
+        severity=label,
         cves=tuple(cves),
         summary=summary[:200],
         modified=str(record.get("modified", "")),
+        severity_source=source,
+        score=cvss if source == "cvss" else None,
+        cvss_score=cvss,
     )
+
+
+def trim_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep only the OSV fields normalisation reads (drops bulky version ranges).
+
+    Storing trimmed *raw* records means future normalisation changes never
+    require refetching from OSV.
+    """
+    out: dict[str, Any] = {
+        k: record[k]
+        for k in ("id", "modified", "summary", "aliases", "upstream", "related", "severity")
+        if k in record
+    }
+    if record.get("details"):
+        out["details"] = str(record["details"])[:500]
+    top = record.get("database_specific") or {}
+    if isinstance(top.get("severity"), str):
+        out["database_specific"] = {"severity": top["severity"]}
+    affected: list[dict[str, Any]] = []
+    for entry in record.get("affected") or []:
+        slim: dict[str, Any] = {}
+        for block in ("ecosystem_specific", "database_specific"):
+            spec = entry.get(block) or {}
+            kept = {k: spec[k] for k in ("urgency", "severity") if isinstance(spec.get(k), str)}
+            if kept:
+                slim[block] = kept
+        if slim:
+            affected.append(slim)
+    if affected:
+        out["affected"] = affected
+    return out
 
 
 # --------------------------------------------------------------------------------------
@@ -355,7 +490,12 @@ def default_cache_path() -> Path:
 
 
 class LocalOSVCache:
-    """SQLite cache of per-package advisory lists and normalised vulnerability records."""
+    """SQLite cache of per-package advisory ID lists and trimmed OSV records.
+
+    Schema v2 stores raw (trimmed) records and normalises them on read; the v0.1
+    ``vuln_cache`` table of pre-normalised payloads is dropped on open, and its
+    records are refetched by the next online scan.
+    """
 
     def __init__(
         self,
@@ -378,17 +518,19 @@ class LocalOSVCache:
                 fetched_at REAL NOT NULL,
                 PRIMARY KEY (ecosystem, package, version)
             );
-            CREATE TABLE IF NOT EXISTS vuln_cache (
+            CREATE TABLE IF NOT EXISTS vuln_records (
                 id         TEXT PRIMARY KEY,
                 modified   TEXT NOT NULL,
-                payload    TEXT NOT NULL,
+                record     TEXT NOT NULL,
                 fetched_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            DROP TABLE IF EXISTS vuln_cache;
             """
         )
-        self._conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES ('tool_version', ?)", (__version__,)
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+            [("tool_version", __version__), ("schema_version", str(CACHE_SCHEMA_VERSION))],
         )
         self._conn.commit()
 
@@ -445,23 +587,38 @@ class LocalOSVCache:
 
     # -- vulnerability records ------------------------------------------------------
     def get_vulns(self, ids: Iterable[str]) -> dict[str, Vulnerability]:
+        """Normalised advisories for the cached subset of ``ids``."""
         wanted = sorted(set(ids))
         out: dict[str, Vulnerability] = {}
         for start in range(0, len(wanted), 500):
             chunk = wanted[start : start + 500]
             placeholders = ",".join("?" * len(chunk))
-            for vid, payload in self._conn.execute(
-                f"SELECT id, payload FROM vuln_cache WHERE id IN ({placeholders})", chunk
+            for vid, record in self._conn.execute(
+                f"SELECT id, record FROM vuln_records WHERE id IN ({placeholders})", chunk
             ):
-                out[vid] = Vulnerability.from_dict(json.loads(payload))
+                out[vid] = normalize_vulnerability(json.loads(record))
         return out
 
-    def put_vulns(self, vulns: Iterable[Vulnerability]) -> None:
+    def put_records(self, records: Iterable[dict[str, Any]]) -> None:
+        """Store raw OSV records (trimmed to the fields normalisation reads)."""
         now = self.clock()
+        rows = []
+        for record in records:
+            if not record.get("id"):
+                continue
+            slim = trim_record(record)
+            rows.append(
+                (
+                    str(slim["id"]),
+                    str(slim.get("modified", "")),
+                    json.dumps(slim, sort_keys=True),
+                    now,
+                )
+            )
         self._conn.executemany(
-            "INSERT OR REPLACE INTO vuln_cache(id, modified, payload, fetched_at) "
+            "INSERT OR REPLACE INTO vuln_records(id, modified, record, fetched_at) "
             "VALUES (?, ?, ?, ?)",
-            [(v.id, v.modified, json.dumps(v.to_dict(), sort_keys=True), now) for v in vulns],
+            rows,
         )
         self._conn.commit()
 
@@ -473,7 +630,7 @@ class LocalOSVCache:
         pkg_fresh = self._conn.execute(
             "SELECT COUNT(*) FROM package_cache WHERE fetched_at > ?", (cutoff,)
         ).fetchone()[0]
-        vuln_total = self._conn.execute("SELECT COUNT(*) FROM vuln_cache").fetchone()[0]
+        vuln_total = self._conn.execute("SELECT COUNT(*) FROM vuln_records").fetchone()[0]
         ecosystems = [
             {"ecosystem": eco, "packages": count}
             for eco, count in self._conn.execute(
@@ -490,6 +647,7 @@ class LocalOSVCache:
             size = 0
         return {
             "path": str(self.path),
+            "schema_version": CACHE_SCHEMA_VERSION,
             "size_bytes": size,
             "ttl_seconds": self.ttl_seconds,
             "package_entries": pkg_total,
@@ -503,9 +661,9 @@ class LocalOSVCache:
 
     def clear(self) -> int:
         removed = self._conn.execute("SELECT COUNT(*) FROM package_cache").fetchone()[0]
-        removed += self._conn.execute("SELECT COUNT(*) FROM vuln_cache").fetchone()[0]
+        removed += self._conn.execute("SELECT COUNT(*) FROM vuln_records").fetchone()[0]
         self._conn.execute("DELETE FROM package_cache")
-        self._conn.execute("DELETE FROM vuln_cache")
+        self._conn.execute("DELETE FROM vuln_records")
         self._conn.commit()
         self._conn.execute("VACUUM")
         return int(removed)
@@ -610,16 +768,24 @@ def scan_packages(
 ) -> CVEScanResult:
     """Resolve advisories for ``packages`` using the cache first, then OSV for misses.
 
-    In ``offline`` mode no network client is used; stale cache entries are accepted
-    and packages never cached are counted in ``uncached``.
+    Each unique ``(osv_name, osv_version)`` pair is queried once; its advisories are
+    attached to every binary package built from it. In ``offline`` mode no network
+    client is used, stale cache entries are accepted and never-cached sources are
+    counted in ``uncached``.
     """
-    result = CVEScanResult(ecosystem=ecosystem, packages_scanned=len(packages), offline=offline)
-    sources = sorted({(p.source, p.source_version) for p in packages})
+    unique = {p.name: p for p in packages}  # one entry per binary package
+    pkgs = [unique[name] for name in sorted(unique)]
+    result = CVEScanResult(ecosystem=ecosystem, packages_scanned=len(pkgs), offline=offline)
+    result.resolution_counts = {
+        "source": sum(1 for p in pkgs if p.resolution == "source"),
+        "binary": sum(1 for p in pkgs if p.resolution == "binary"),
+    }
+    keys = sorted({(p.osv_name, p.osv_version) for p in pkgs})
     cached = cache.load_ecosystem(ecosystem, allow_stale=offline)
 
     resolved: dict[tuple[str, str], list[str]] = {}
     misses: list[tuple[str, str]] = []
-    for key in sources:
+    for key in keys:
         if key in cached:
             resolved[key] = cached[key]
             result.cache_hits += 1
@@ -644,50 +810,66 @@ def scan_packages(
             backfill = sorted(all_ids - known_vulns.keys())
             if backfill:
                 records, errors = client.get_vulns(backfill)
-                normalized = [normalize_vulnerability(r) for r in records]
-                cache.put_vulns(normalized)
-                known_vulns.update({v.id: v for v in normalized})
+                cache.put_records(records)
+                known_vulns.update({str(r.get("id")): normalize_vulnerability(r) for r in records})
                 if errors:
                     result.errors.append(f"{len(errors)} advisory detail lookups failed")
         finally:
             if own_client:
                 client.close()
 
-    by_source: dict[tuple[str, str], tuple[Vulnerability, ...]] = {}
+    by_key: dict[tuple[str, str], tuple[Vulnerability, ...]] = {}
     for key, ids in resolved.items():
         if ids:
-            vulns = [known_vulns.get(vid) or Vulnerability(id=vid) for vid in set(ids)]
-            by_source[key] = tuple(
+            vulns = [known_vulns.get(vid) or Vulnerability(id=vid) for vid in sorted(set(ids))]
+            by_key[key] = tuple(
                 sorted(
                     inherit_notice_severity(vulns),
-                    key=lambda v: (-SEVERITY_ORDER[v.severity], v.id),
+                    key=lambda v: (-SEVERITY_ORDER[v.severity], -v.base_score, v.id),
                 )
             )
 
-    for pkg in packages:
-        vulns = by_source.get((pkg.source, pkg.source_version))
+    for pkg in pkgs:
+        vulns = by_key.get((pkg.osv_name, pkg.osv_version))
         if vulns:
             result.findings.append(
-                PackageFinding(pkg.name, pkg.version, pkg.source, pkg.source_version, vulns)
+                PackageFinding(
+                    pkg.name, pkg.version, pkg.osv_name, pkg.osv_version, vulns, pkg.resolution
+                )
             )
-    result.findings.sort(key=lambda f: (-SEVERITY_ORDER[f.max_severity], f.package))
+    result.findings.sort(key=lambda f: (-SEVERITY_ORDER[f.max_severity], -f.base_score, f.package))
     return result
 
 
 def inherit_notice_severity(vulns: Sequence[Vulnerability]) -> list[Vulnerability]:
-    """Give severity-less notices (e.g. ``USN-*``, ``DSA-*``) the highest severity
-    among sibling advisories for the same package that share a CVE identifier."""
-    by_cve: dict[str, int] = {}
+    """Give severity-less notices (e.g. ``USN-*``, ``DSA-*``) the severity and score
+    of the highest-rated sibling advisory for the same package sharing a CVE ID."""
+    best_for_cve: dict[str, Vulnerability] = {}
     for v in vulns:
-        if v.severity != "UNKNOWN":
-            for cve in v.cves:
-                by_cve[cve] = max(by_cve.get(cve, 0), SEVERITY_ORDER[v.severity])
-    names = {rank: name for name, rank in SEVERITY_ORDER.items()}
+        if v.severity == "UNKNOWN":
+            continue
+        for cve in v.cves:
+            current = best_for_cve.get(cve)
+            if current is None or (SEVERITY_ORDER[v.severity], v.base_score) > (
+                SEVERITY_ORDER[current.severity],
+                current.base_score,
+            ):
+                best_for_cve[cve] = v
     out: list[Vulnerability] = []
     for v in vulns:
-        ranks = [by_cve[c] for c in v.cves if c in by_cve]
-        if v.severity == "UNKNOWN" and ranks:
-            v = Vulnerability(v.id, names[max(ranks)], v.cves, v.summary, v.modified)
+        siblings = [best_for_cve[c] for c in v.cves if c in best_for_cve]
+        if v.severity == "UNKNOWN" and siblings:
+            best = max(siblings, key=lambda s: (SEVERITY_ORDER[s.severity], s.base_score, s.id))
+            v = Vulnerability(
+                id=v.id,
+                severity=best.severity,
+                cves=v.cves,
+                summary=v.summary,
+                modified=v.modified,
+                severity_source="inherited",
+                score=best.score,
+                cvss_score=v.cvss_score,
+            )
         out.append(v)
     return out
 
@@ -731,9 +913,8 @@ def _fetch_misses(
     known_vulns.update({k: v for k, v in cached_vulns.items() if k not in to_fetch})
     if to_fetch:
         records, errors = client.get_vulns(to_fetch)
-        normalized = [normalize_vulnerability(r) for r in records]
-        cache.put_vulns(normalized)
-        known_vulns.update({v.id: v for v in normalized})
+        cache.put_records(records)
+        known_vulns.update({str(r.get("id")): normalize_vulnerability(r) for r in records})
         if errors:
             result.errors.append(f"{len(errors)} advisory detail lookups failed")
     cache.put_packages(ecosystem, entries)

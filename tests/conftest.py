@@ -21,6 +21,9 @@ tcp   LISTEN 0      4096                *:9100             *:*
 """
 
 
+LAB_DIR = Path(__file__).resolve().parent.parent / "examples" / "vuln-lab"
+
+
 def systemctl_show(
     *,
     nnp: str = "no",
@@ -30,12 +33,22 @@ def systemctl_show(
     active: str = "active",
     load: str = "loaded",
     pid: int = 0,
+    fragment: str = "",
 ) -> str:
     return (
-        f"LoadState={load}\nActiveState={active}\nMainPID={pid}\n"
+        f"LoadState={load}\nActiveState={active}\nMainPID={pid}\nFragmentPath={fragment}\n"
         f"NoNewPrivileges={nnp}\nProtectSystem={protect_system}\n"
         f"ProtectHome={protect_home}\nPrivateTmp={private_tmp}\n"
     )
+
+
+def write_tree(root: Path, files: dict[str, str]) -> Path:
+    """Create ``files`` (relative path -> content) under ``root``; returns ``root``."""
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return root
 
 
 class FakeRunner:

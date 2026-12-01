@@ -1,0 +1,54 @@
+# deb-sec-audit VULNERABLE TEST LAB -- intentionally insecure, for local testing only.
+#
+#   make demo                    # build + run; artefacts land in ./lab-out/
+#
+# or by hand, from the repository root:
+#
+#   docker build -f examples/Dockerfile.vuln-lab -t deb-sec-audit-vuln-lab .
+#   docker run --rm -v "$PWD/lab-out:/out" deb-sec-audit-vuln-lab
+#
+# The image never publishes ports. ubuntu:22.04 ships Python 3.10 but deb-sec-audit
+# needs >= 3.11, so a pinned, self-contained CPython is installed with uv.
+
+ARG UV_VERSION=0.13.10
+FROM ghcr.io/astral-sh/uv:${UV_VERSION} AS uv
+
+FROM ubuntu:22.04
+
+ARG PYTHON_VERSION=3.12
+ENV DEBIAN_FRONTEND=noninteractive \
+    UV_PYTHON_INSTALL_DIR=/opt/python \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1 \
+    UV_NO_CACHE=1
+
+# The service under test (sshd) and the socket tool the auditor drives (ss).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends openssh-server iproute2 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uv /uv /usr/local/bin/uv
+
+# Install deb-sec-audit into an isolated virtual environment.
+COPY pyproject.toml README.md LICENSE /src/
+COPY src /src/src
+RUN uv venv --python "${PYTHON_VERSION}" /opt/venv \
+ && uv pip install --python /opt/venv/bin/python /src \
+ && ln -s /opt/venv/bin/deb-sec-audit /usr/local/bin/deb-sec-audit \
+ && deb-sec-audit --version
+
+# Intentionally weak configuration. The drop-in re-enables password logins because
+# OpenSSH keeps the first value it reads (first-match-wins).
+COPY examples/vuln-lab/etc/ssh/sshd_config /etc/ssh/sshd_config
+COPY examples/vuln-lab/etc/ssh/sshd_config.d/ /etc/ssh/sshd_config.d/
+COPY examples/vuln-lab/etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/20auto-upgrades
+
+# A container cannot change the host kernel's sysctls, mounts or LSM state, so
+# permissive /proc/sys, /proc/mounts and /sys fixtures are scanned instead.
+COPY examples/vuln-lab/proc /opt/vuln-lab/proc
+COPY examples/vuln-lab/sys /opt/vuln-lab/sys
+COPY examples/vuln-lab/baseline.json examples/vuln-lab/demo.sh examples/vuln-lab/verify.py /opt/vuln-lab/
+RUN chmod 0755 /opt/vuln-lab/demo.sh
+
+VOLUME ["/out"]
+ENTRYPOINT ["/opt/vuln-lab/demo.sh"]
