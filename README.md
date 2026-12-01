@@ -1,6 +1,6 @@
 # deb-sec-audit
 
-[![CI](https://github.com/OWNER/deb-sec-audit/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/deb-sec-audit/actions/workflows/ci.yml)
+[![CI](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/actions/workflows/ci.yml/badge.svg)](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue)
 ![Platforms](https://img.shields.io/badge/platform-Debian%2011%2F12%2F13%20%7C%20Ubuntu%2022.04%2F24.04%2F26.04-orange)
 ![Deterministic](https://img.shields.io/badge/AI%2FLLM-none%20%E2%80%94%20100%25%20rule--based-success)
@@ -65,8 +65,8 @@ reproducible: the same input always gives the same output.
 Requires Python 3.11+ on Debian 11/12/13 or Ubuntu 22.04/24.04/26.04 LTS.
 
 ```bash
-git clone https://github.com/OWNER/deb-sec-audit.git
-cd deb-sec-audit
+git clone https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git
+cd Deb-sec-audit-CLI-build
 python3 -m venv .venv && . .venv/bin/activate
 pip install -e ".[dev]"        # or: pip install .
 deb-sec-audit --version
