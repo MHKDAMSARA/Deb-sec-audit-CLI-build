@@ -93,7 +93,9 @@ jobs:
         include:
           - os: windows-latest
             remediation: remediate.ps1
-          - os: macos-latest
+          - os: macos-latest    # current macOS on Apple silicon
+            remediation: remediate.sh
+          - os: macos-15-intel  # previous macOS on Intel (separate runner pool)
             remediation: remediate.sh
     defaults:
       run:

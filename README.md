@@ -681,7 +681,8 @@ elsewhere. Where PowerShell or bash is available:
 
 CI also:
 
-- runs the suite on Windows and macOS runners, including a **live audit** of the runner
+- runs the suite on Windows and macOS (Apple silicon and Intel) runners, including a
+  **live audit** of the runner
 - checks the native report and validates its SARIF against the official OASIS SARIF
   2.1.0 schema
 - **applies the remediation on the throwaway runner**, then re-scans: every fix that

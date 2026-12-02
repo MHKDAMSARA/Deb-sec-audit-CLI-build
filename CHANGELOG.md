@@ -57,10 +57,10 @@ All notable changes to this project are documented here. The format follows
   - SSH hardening without GNU `sed -i` or systemd
 - **Shared `ControlSpec`** helper for declaring controls, and `os_name` / `os_version`
   in the hardening report.
-- **CI** runs a live audit on the Windows and macOS runners and validates the report
-  and SARIF. It also checks the generated script (PowerShell parser or `bash -n`, then
-  a dry-run). Finally it **applies the remediation on the throwaway runner and
-  re-scans**: every fix that takes effect at once must pass (unless the script left it
+- **CI** runs a live audit on the Windows and macOS (Apple silicon and Intel) runners and
+  validates the report and SARIF. It also checks the generated script (PowerShell parser
+  or `bash -n`, then a dry-run). Finally it **applies the remediation on the throwaway
+  runner and re-scans**: every fix that takes effect at once must pass (unless the script left it
   for manual review), and nothing may regress. Failing tests and the live audit results
   are published as annotations, which anyone can read.
 
