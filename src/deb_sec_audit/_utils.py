@@ -1,12 +1,37 @@
-"""Shared helpers: subprocess execution with graceful degradation."""
+"""Shared helpers: subprocess execution with graceful degradation, and TLS trust."""
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
+import ssl
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+
+
+def tls_context() -> ssl.SSLContext:
+    """Certificate verification that also works behind corporate TLS inspection.
+
+    Trusts the Mozilla CA bundle shipped with httpx (``certifi``), plus the operating
+    system's trust store (Windows certificate store, ``/etc/ssl/certs``...), where
+    company proxies install their own root certificate, plus an extra PEM bundle named
+    by ``SSL_CERT_FILE``. Verification is never turned off.
+    """
+    try:
+        import certifi
+
+        context = ssl.create_default_context(cafile=certifi.where())
+    except (ImportError, OSError, ssl.SSLError):
+        context = ssl.create_default_context()
+    with contextlib.suppress(ssl.SSLError):  # an unreadable OS store keeps bundled roots
+        context.load_default_certs()
+    extra = os.environ.get("SSL_CERT_FILE")
+    if extra and Path(extra).is_file():
+        context.load_verify_locations(cafile=extra)
+    return context
 
 
 @dataclass(frozen=True)

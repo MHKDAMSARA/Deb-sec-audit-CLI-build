@@ -34,7 +34,7 @@ from typing import Any
 import httpx
 
 from deb_sec_audit import __version__
-from deb_sec_audit._utils import CommandRunner, run_command
+from deb_sec_audit._utils import CommandRunner, run_command, tls_context
 from deb_sec_audit.platforms import detect_ecosystems
 
 OSV_API = "https://api.osv.dev/v1"
@@ -899,6 +899,7 @@ class OSVClient:
             base_url=base_url,
             timeout=timeout,
             transport=transport,
+            verify=tls_context(),
             headers={"User-Agent": f"deb-sec-audit/{__version__}"},
         )
         self.max_workers = max_workers

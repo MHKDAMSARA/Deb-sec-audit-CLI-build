@@ -845,3 +845,26 @@ def test_feed_payloads_are_plain_json(tmp_path: Path) -> None:
     assert rows is not None
     json.dumps(rows[0])  # serialisable, trimmed rows
     assert set(rows[0]["rows"][0]) == {"cve", "severity", "impact", "score", "vector", "kbs"}
+
+
+def test_tls_context_trusts_bundled_os_and_extra_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import ssl
+
+    import certifi
+
+    from deb_sec_audit._utils import tls_context
+
+    mozilla = ssl.create_default_context(cafile=certifi.where()).cert_store_stats()["x509_ca"]
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    context = tls_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.cert_store_stats()["x509_ca"] >= mozilla  # bundled roots, plus the OS's
+
+    # An extra PEM bundle loads. (OpenSSL then reads it instead of the system bundle
+    # file for its default paths, so only the bundled roots are a lower bound.)
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    assert tls_context().cert_store_stats()["x509_ca"] >= mozilla
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))  # ignored, no error
+    assert tls_context().cert_store_stats()["x509_ca"] >= mozilla

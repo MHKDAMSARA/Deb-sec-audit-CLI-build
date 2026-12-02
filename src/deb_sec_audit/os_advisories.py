@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 
 from deb_sec_audit import __version__
+from deb_sec_audit._utils import tls_context
 from deb_sec_audit.cve_scanner import LocalOSVCache
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
@@ -48,6 +49,7 @@ class FeedClient:
         self._client = httpx.Client(
             timeout=timeout,
             transport=transport,
+            verify=tls_context(),
             follow_redirects=True,
             headers={"User-Agent": f"deb-sec-audit/{__version__}", "Accept": "application/json"},
         )

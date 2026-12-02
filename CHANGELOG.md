@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-02
+
+### Added
+
+- **docs/REAL_WORLD_TESTING.md**: what the tool found and fixed on real machines with
+  live vendor data, covering a Windows 11 laptop, Windows Server 2025, macOS 26 (Apple
+  silicon), macOS 15 (Intel), Ubuntu 26.04 on WSL, 8 distribution containers and the
+  vulnerable lab. It also lists what has not been tested on real hardware yet. The
+  README gains a summary table.
+
+### Fixed
+
+- **Corporate networks.** HTTPS to OSV, Microsoft, SOFA, CVE records and CISA now trusts
+  the operating system's certificate store as well as the bundled Mozilla roots, plus an
+  optional `SSL_CERT_FILE`. Before, a company proxy that inspects TLS made every CVE
+  lookup fail. Proxies (`HTTPS_PROXY`, `NO_PROXY`) were already honoured.
+- **Packaging.** The license is declared as an SPDX expression (`license = "MIT"`,
+  `license-files`) instead of the table form and license classifier. setuptools warned
+  that builds would need updating by 2027-02-18. The build now requires setuptools 77
+  or later.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added

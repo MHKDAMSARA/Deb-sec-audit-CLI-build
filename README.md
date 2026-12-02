@@ -57,6 +57,21 @@ on Windows) or **SARIF v2.1.0** for GitHub Code Scanning.
 
 There is no AI and no heuristics: the same input always produces the same output.
 
+## Tested in the real world
+
+These are not just unit tests: each row is a real machine with live Microsoft, Apple,
+OSV and CISA data. Full results, and what has **not** been tested on real hardware yet,
+are in [docs/REAL_WORLD_TESTING.md](docs/REAL_WORLD_TESTING.md).
+
+| Machine | What the scan found | Fix script |
+|---|---|---|
+| Windows 11 26H2 laptop (not elevated) | 23 controls; patched to the November 2026 update; with the build set back to an older one, 598 open CVEs with SMB and RPC exposure ranked CRITICAL | dry-run OK, `-Apply` refused without admin |
+| Windows Server 2025 (GitHub runner) | 10 failing controls; up to date | 5 controls fixed by `-Apply`, nothing regressed |
+| macOS 26.7.2, Apple silicon (GitHub runner) | 14 failing controls; 26.7.3 missing: 8 CVEs, 1 exploited | 10 controls fixed with `sudo` (bash 3.2) |
+| macOS 15.7.9, Intel (GitHub runner) | 4 releases missing: 392 CVEs, 2 exploited | 10 controls fixed with `sudo` |
+| Ubuntu 26.04 (WSL 2) | 544 packages, 585 unique CVEs from OSV | dry-run OK |
+| Debian, Ubuntu, Rocky, AlmaLinux, RHEL, openSUSE, Alpine, Fedora | live scans in their official containers on every push | – |
+
 ---
 
 ## Supported platforms
@@ -221,6 +236,14 @@ pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git
 
 The runtime dependencies are `typer`, `rich` and `httpx`, plus the standard library.
 There are no AI or LLM libraries.
+
+**Proxies and company certificates.** CVE lookups honour `HTTPS_PROXY`, `HTTP_PROXY` and
+`NO_PROXY`. TLS certificates are checked against the bundled Mozilla roots **and** the
+operating system's trust store (Windows certificate store, `/etc/ssl/certs`, macOS
+system roots). A company proxy that inspects HTTPS therefore works once its root is
+installed the usual way. `SSL_CERT_FILE=/path/to/extra.pem` adds another bundle.
+Certificate checks are never turned off. To scan with no network at all, see
+`--offline` and the [cache](#cache-management).
 
 > **Tip:** Run as root (`sudo -E .venv/bin/deb-sec-audit scan`) for complete results.
 > Without root, `sshd -T`, AppArmor profile lists, firewall status and socket owner
@@ -619,11 +642,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v0.5.0
+      A U D I T   v0.5.1
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 0.5.0 ─────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 0.5.1 ─────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9                                                           │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 2 skipped)  Kernel CIS: 57%            │
@@ -660,7 +683,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 0.5.0 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 0.5.1 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
