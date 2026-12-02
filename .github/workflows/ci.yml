@@ -84,6 +84,26 @@ jobs:
           deb-sec-audit scan --offline --json > offline.json
           deb-sec-audit cache-stats
 
+      - name: Policy, HTML report, monitor and a real systemd schedule (install, run, remove)
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
+        run: |
+          deb-sec-audit init-policy policy.toml
+          deb-sec-audit scan --skip-cve --policy policy.toml --html-out report.html > /dev/null
+          grep -q "Security audit report" report.html
+          deb-sec-audit monitor --state-dir monitor-state --skip-cve
+          deb-sec-audit monitor --state-dir monitor-state --skip-cve
+          test "$(wc -l < monitor-state/history.jsonl)" -eq 2
+          deb-sec-audit schedule --state-dir /var/lib/dsa-ci --skip-cve --out install-schedule.sh
+          bash install-schedule.sh
+          sudo bash install-schedule.sh --apply
+          systemctl list-timers deb-sec-audit-monitor.timer --no-pager
+          sudo systemctl start deb-sec-audit-monitor.service   # oneshot: returns when done
+          sudo test -s /var/lib/dsa-ci/latest.json
+          sudo tail -1 /var/lib/dsa-ci/history.jsonl
+          sudo journalctl -t deb-sec-audit --no-pager | tail -3
+          sudo bash install-schedule.sh --remove
+          if systemctl cat deb-sec-audit-monitor.timer >/dev/null 2>&1; then echo 'timer still installed'; exit 1; fi
+
   native:
     name: ${{ matrix.os }} / Python 3.12 (native host checks)
     runs-on: ${{ matrix.os }}
@@ -184,6 +204,65 @@ jobs:
           $report = deb-sec-audit scan --json | ConvertFrom-Json
           if (-not $report.host.platform.supported) { exit 1 }
           if ($report.hardening.checks.Count -lt 16) { exit 1 }
+
+      - name: Policy, HTML report and monitor history
+        run: |
+          deb-sec-audit init-policy policy.toml
+          deb-sec-audit scan --policy policy.toml --html-out report.html --json > policy.json
+          python -c "import json; r = json.load(open('policy.json')); assert r['policy']['path'] == 'policy.toml', r['policy']"
+          grep -q "Security audit report" report.html
+          deb-sec-audit monitor --state-dir monitor-state --no-os-log
+          deb-sec-audit monitor --state-dir monitor-state
+          test -s monitor-state/latest.html && test -s monitor-state/baseline.json
+          test "$(wc -l < monitor-state/history.jsonl)" -eq 2
+
+      - name: Daily schedule - install for real, run once, remove (Windows Task Scheduler)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP 'dsa-monitor'
+          deb-sec-audit schedule --state-dir $state --out install-schedule.ps1
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install-schedule.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install-schedule.ps1 -Apply
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $name = 'deb-sec-audit daily scan'
+          Get-ScheduledTask -TaskName $name | Format-List TaskName, State
+          Start-ScheduledTask -TaskName $name
+          $report = Join-Path $state 'latest.json'
+          $deadline = (Get-Date).AddMinutes(8)
+          do {
+            Start-Sleep -Seconds 5
+            $task = Get-ScheduledTask -TaskName $name
+            $info = Get-ScheduledTaskInfo -TaskName $name
+            $done = (Test-Path $report) -and $task.State -ne 'Running'
+          } until ($done -or (Get-Date) -gt $deadline)
+          $info | Format-List LastRunTime, LastTaskResult
+          if (-not (Test-Path (Join-Path $state 'latest.json'))) { Write-Host 'no report from the SYSTEM run'; exit 1 }
+          if ($info.LastTaskResult -ne 0) { exit 1 }
+          (Get-Content (Join-Path $state 'history.jsonl'))[-1]
+          $event = Get-EventLog -LogName Application -Source 'deb-sec-audit' -Newest 1
+          $event | Format-List EventID, EntryType, Message
+          if ($event.EventID -notin 100, 101) { Write-Host 'no event log entry from the SYSTEM run'; exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\install-schedule.ps1 -Remove
+          if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) { exit 1 }
+
+      - name: Daily schedule - install for real, run once, remove (macOS launchd)
+        if: runner.os == 'macOS'
+        run: |
+          state="$RUNNER_TEMP/dsa-monitor"
+          deb-sec-audit schedule --state-dir "$state" --out install-schedule.sh
+          /bin/bash install-schedule.sh
+          sudo /bin/bash install-schedule.sh --apply
+          label=io.github.mhkdamsara.deb-sec-audit.monitor
+          sudo launchctl print "system/$label" | head -20
+          sudo launchctl kickstart -k "system/$label"
+          for _ in $(seq 1 96); do sudo test -s "$state/latest.json" && break; sleep 5; done
+          sudo tail -5 "$state/launchd.log" || true
+          sudo test -s "$state/latest.json"
+          sudo tail -1 "$state/history.jsonl"
+          sudo /bin/bash install-schedule.sh --remove
+          if sudo launchctl print "system/$label" >/dev/null 2>&1; then echo 'job still loaded'; exit 1; fi
 
   package:
     name: Package (build, twine check, wheel smoke test)

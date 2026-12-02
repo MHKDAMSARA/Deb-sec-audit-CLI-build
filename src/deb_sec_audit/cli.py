@@ -14,7 +14,8 @@ import json
 import platform as pyplatform
 import socket
 import sys
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -44,19 +45,37 @@ from deb_sec_audit.drift import (
     save_snapshot,
 )
 from deb_sec_audit.hardening import (
+    DEFAULT_LIMITS,
     DEFAULT_PROC,
     DEFAULT_SYS,
     FAIL,
     PASS,
     SKIP,
+    WAIVED,
     HardeningReport,
     run_hardening_audit,
 )
+from deb_sec_audit.html_report import render_html, write_html
 from deb_sec_audit.macos import run_macos_audit
 from deb_sec_audit.macos_cve import mac_host, scan_macos
+from deb_sec_audit.monitor import DEFAULT_KEEP, log_to_os, record_run
 from deb_sec_audit.platforms import Platform, current_system, detect_platform
+from deb_sec_audit.policy import (
+    TEMPLATE,
+    Policy,
+    PolicyError,
+    PolicyOutcome,
+    apply_policy,
+    load_policy,
+)
 from deb_sec_audit.remediate import write_script
 from deb_sec_audit.sarif import build_sarif, write_sarif
+from deb_sec_audit.schedule import (
+    DEFAULT_STATE_DIR,
+    ScheduleError,
+    monitor_command,
+)
+from deb_sec_audit.schedule import generate as generate_schedule
 from deb_sec_audit.windows import run_windows_audit
 from deb_sec_audit.windows_cve import scan_windows, windows_host
 
@@ -82,7 +101,8 @@ app = typer.Typer(
 out = Console(highlight=False)
 err = Console(stderr=True, highlight=False)
 
-STATUS_STYLE = {PASS: "green", FAIL: "bold red", SKIP: "dim"}
+STATUS_STYLE = {PASS: "green", FAIL: "bold red", SKIP: "dim", WAIVED: "cyan"}
+STATUS_ORDER = {FAIL: 0, WAIVED: 1, PASS: 2, SKIP: 3}
 SEVERITY_LABEL = {"CRITICAL": "CRIT", "HIGH": "HIGH", "MEDIUM": "MED", "LOW": "LOW"}
 #: What the progress spinner says while each platform's checks run.
 AUDIT_STATUS = {
@@ -103,6 +123,17 @@ RISK_STYLE = {
     "UNKNOWN": "dim",
 }
 
+PolicyOption = Annotated[
+    Path | None,
+    typer.Option(
+        "--policy",
+        metavar="FILE",
+        envvar="DEB_SEC_AUDIT_POLICY",
+        help="Organisation policy (TOML): thresholds, switched-off controls and waivers "
+        "with expiry dates. Create one with 'deb-sec-audit init-policy'.",
+        dir_okay=False,
+    ),
+]
 CacheOption = Annotated[
     Path | None,
     typer.Option(
@@ -256,8 +287,19 @@ def scan(
         Path,
         typer.Option("--os-release", help="os-release file to read.", hidden=True),
     ] = Path("/etc/os-release"),
+    policy_file: PolicyOption = None,
+    html_out: Annotated[
+        Path | None,
+        typer.Option(
+            "--html-out",
+            metavar="PATH",
+            help="Write a self-contained HTML report (opens offline, prints to PDF).",
+            dir_okay=False,
+        ),
+    ] = None,
 ) -> None:
     """Audit hardening, scan installed packages for CVEs and correlate host risk."""
+    policy = _load_policy(policy_file)
     system = current_system()
     os_info = parse_os_release(os_release) if system == "linux" else {}
     host = detect_platform(os_info, system)
@@ -268,15 +310,94 @@ def scan(
         _unsupported_platform(host, hostname, as_json=as_json, sarif_out=sarif_out)
         raise typer.Exit(EXIT_OK)
 
-    status_console = err if as_json else out
-    with status_console.status(AUDIT_STATUS[host.system]):
+    outcome = _run_scan(
+        host,
+        hostname,
+        os_info,
+        offline=offline,
+        skip_cve=skip_cve,
+        cache_db=cache_db,
+        sshd_t=sshd_t,
+        proc_root=proc_root,
+        sys_root=sys_root,
+        policy=policy,
+        console=err if as_json else out,
+    )
+    report = _write_outputs(
+        outcome,
+        save_baseline=save_baseline,
+        remediate_out=remediate_out,
+        sarif_out=sarif_out,
+        html_out=html_out,
+    )
+    if as_json:
+        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    else:
+        _render_scan(outcome)
+
+    if fail_on_critical and outcome.correlation.has_critical:
+        raise typer.Exit(EXIT_CRITICAL)
+
+
+@dataclass
+class ScanOutcome:
+    """Everything one scan produced, before it is written anywhere."""
+
+    host: Platform
+    hostname: str
+    os_info: dict[str, str]
+    hardening: HardeningReport
+    cve: CVEScanResult | None
+    correlation: CorrelationResult
+    ecosystem: str | None
+    notes: list[str]
+    policy: PolicyOutcome | None
+    generated_at: datetime
+
+
+def _today() -> date:
+    """Today's date for waiver expiry (a function so tests can pin it)."""
+    return date.today()
+
+
+def _load_policy(path: Path | None) -> Policy | None:
+    if path is None:
+        return None
+    try:
+        return load_policy(path)
+    except PolicyError as exc:
+        err.print(f"[bold red]Invalid policy:[/] {escape(str(exc))}")
+        raise typer.Exit(EXIT_ERROR) from exc
+
+
+def _run_scan(
+    host: Platform,
+    hostname: str,
+    os_info: dict[str, str],
+    *,
+    offline: bool,
+    skip_cve: bool,
+    cache_db: Path | None,
+    sshd_t: bool,
+    proc_root: Path,
+    sys_root: Path,
+    policy: Policy | None,
+    console: Console,
+) -> ScanOutcome:
+    """Hardening audit, CVE scan, policy and correlation for this host."""
+    limits = policy.limits if policy else DEFAULT_LIMITS
+    with console.status(AUDIT_STATUS[host.system]):
         if host.system == "windows":
-            hardening = run_windows_audit()
+            hardening = run_windows_audit(limits=limits)
         elif host.system == "darwin":
-            hardening = run_macos_audit(use_sshd_t=sshd_t)
+            hardening = run_macos_audit(use_sshd_t=sshd_t, limits=limits)
         else:
             hardening = run_hardening_audit(
-                proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t, family=host.family
+                proc_root=proc_root,
+                sys_root=sys_root,
+                use_sshd_t=sshd_t,
+                family=host.family,
+                limits=limits,
             )
     if hardening.os_name:
         host = replace(
@@ -293,7 +414,7 @@ def scan(
         notes.append("CVE scan skipped (--skip-cve)")
     elif host.system in ("windows", "darwin"):
         cve = _scan_os_cves(
-            host, hardening, offline=offline, cache_db=cache_db, console=status_console, notes=notes
+            host, hardening, offline=offline, cache_db=cache_db, console=console, notes=notes
         )
         if cve is not None:
             ecosystem = cve.ecosystem
@@ -306,7 +427,7 @@ def scan(
             notes.append(f"{host.package_manager} package inventory unavailable: CVE scan skipped")
         else:
             label = "Reading OSV cache" if offline else "Querying OSV.dev"
-            with status_console.status(
+            with console.status(
                 f"{label} for {len(packages)} packages ({', '.join(host.ecosystems)})..."
             ):
                 try:
@@ -320,6 +441,11 @@ def scan(
                     + (" (offline mode)" if offline else "")
                 )
 
+    policy_outcome = None
+    if policy is not None:
+        policy_outcome = apply_policy(policy, hardening, cve, today=_today())
+        notes.extend(policy_outcome.notes())
+
     correlation = correlate(
         cve.findings if cve else [],
         hardening.sockets,
@@ -327,17 +453,77 @@ def scan(
         kernel_pass_ratio=hardening.category_pass_ratio("kernel"),
         platform=host.system,
     )
+    return ScanOutcome(
+        host=host,
+        hostname=hostname,
+        os_info=os_info,
+        hardening=hardening,
+        cve=cve,
+        correlation=correlation,
+        ecosystem=ecosystem,
+        notes=notes,
+        policy=policy_outcome,
+        generated_at=datetime.now(UTC).replace(microsecond=0),
+    )
 
+
+def _snapshot(outcome: ScanOutcome) -> dict[str, Any]:
+    return build_snapshot(
+        outcome.hardening,
+        outcome.cve,
+        hostname=outcome.hostname,
+        ecosystem=outcome.ecosystem,
+        distro=outcome.host.distro_id,
+        family=outcome.host.family,
+        generated_at=outcome.generated_at,
+    )
+
+
+def _sarif(outcome: ScanOutcome) -> dict[str, Any]:
+    return build_sarif(
+        outcome.hardening,
+        outcome.cve,
+        outcome.correlation,
+        hostname=outcome.hostname,
+        ecosystem=outcome.ecosystem,
+        notes=[*outcome.hardening.notes, *_cve_messages(outcome.cve), *outcome.notes],
+        package_manager=outcome.host.package_manager,
+        distro=outcome.host.distro_id or outcome.host.family or None,
+    )
+
+
+def _report(outcome: ScanOutcome) -> dict[str, Any]:
+    """The ``--json`` report (also what the HTML report is rendered from)."""
+    return {
+        "tool": "deb-sec-audit",
+        "version": __version__,
+        "generated_at": outcome.generated_at.isoformat(),
+        "host": {
+            "hostname": outcome.hostname,
+            "os": outcome.host.pretty_name or outcome.os_info.get("PRETTY_NAME"),
+            "ecosystem": outcome.ecosystem,
+            "platform": outcome.host.to_dict(),
+        },
+        "hardening": outcome.hardening.to_dict(),
+        "cve": outcome.cve.to_dict() if outcome.cve else None,
+        "correlation": outcome.correlation.to_dict(),
+        "policy": outcome.policy.to_dict() if outcome.policy else None,
+        "notes": outcome.notes,
+    }
+
+
+def _write_outputs(
+    outcome: ScanOutcome,
+    *,
+    save_baseline: Path | None = None,
+    remediate_out: Path | None = None,
+    sarif_out: Path | None = None,
+    html_out: Path | None = None,
+) -> dict[str, Any]:
+    """Write the requested files (their notes go into the report); returns the report."""
+    notes, host, hardening, cve = outcome.notes, outcome.host, outcome.hardening, outcome.cve
     if save_baseline:
-        snapshot = build_snapshot(
-            hardening,
-            cve,
-            hostname=hostname,
-            ecosystem=ecosystem,
-            distro=host.distro_id,
-            family=host.family,
-        )
-        save_snapshot(snapshot, save_baseline)
+        save_snapshot(_snapshot(outcome), save_baseline)
         notes.append(f"Baseline saved to {save_baseline}")
     if remediate_out:
         write_script(
@@ -346,6 +532,7 @@ def scan(
             hardening.unexpected_suid,
             system=host.system,
             patch=cve.os_patch if cve else None,
+            limits=outcome.policy.policy.limits if outcome.policy else DEFAULT_LIMITS,
         )
         if host.system == "windows":
             hint = "" if remediate_out.suffix.lower() == ".ps1" else "; save it as .ps1 to run it"
@@ -356,42 +543,17 @@ def scan(
         else:
             notes.append(f"Remediation script written to {remediate_out} (dry-run by default)")
     if sarif_out:
-        sarif = build_sarif(
-            hardening,
-            cve,
-            correlation,
-            hostname=hostname,
-            ecosystem=ecosystem,
-            notes=[*hardening.notes, *_cve_messages(cve), *notes],
-            package_manager=host.package_manager,
-            distro=host.distro_id or host.family or None,
-        )
+        sarif = _sarif(outcome)
         write_sarif(sarif, sarif_out)
         notes.append(
             f"SARIF v2.1.0 written to {sarif_out} ({len(sarif['runs'][0]['results'])} results)"
         )
-
-    if as_json:
-        report: dict[str, Any] = {
-            "tool": "deb-sec-audit",
-            "version": __version__,
-            "host": {
-                "hostname": hostname,
-                "os": host.pretty_name or os_info.get("PRETTY_NAME"),
-                "ecosystem": ecosystem,
-                "platform": host.to_dict(),
-            },
-            "hardening": hardening.to_dict(),
-            "cve": cve.to_dict() if cve else None,
-            "correlation": correlation.to_dict(),
-            "notes": notes,
-        }
-        sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
-    else:
-        _render_scan(hostname, host, hardening, cve, correlation, notes)
-
-    if fail_on_critical and correlation.has_critical:
-        raise typer.Exit(EXIT_CRITICAL)
+    if html_out:
+        notes.append(f"HTML report written to {html_out}")
+    report = _report(outcome)
+    if html_out:
+        write_html(render_html(report), html_out)
+    return report
 
 
 def _cve_messages(cve: CVEScanResult | None) -> list[str]:
@@ -465,20 +627,18 @@ def _unsupported_platform(
     out.print(Panel(body, title=f"deb-sec-audit {__version__}", expand=False))
 
 
-def _render_scan(
-    hostname: str,
-    host: Platform,
-    hardening: HardeningReport,
-    cve: CVEScanResult | None,
-    correlation: CorrelationResult,
-    notes: list[str],
-) -> None:
+def _render_scan(outcome: ScanOutcome) -> None:
+    hostname, host, hardening = outcome.hostname, outcome.host, outcome.hardening
+    cve, correlation, notes = outcome.cve, outcome.correlation, outcome.notes
     score = hardening.score
     score_txt = "n/a" if score is None else f"{score:.1f}%"
     score_style = (
         "dim" if score is None else ("green" if score >= 80 else "yellow" if score >= 60 else "red")
     )
-    counts = f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)"
+    waived = f" / {hardening.waived} waived" if hardening.waived else ""
+    counts = (
+        f"({hardening.passed} pass / {hardening.failed} fail{waived} / {hardening.skipped} skipped)"
+    )
     if host.system == "linux":
         kernel = hardening.category_pass_ratio("kernel")
         kernel_txt = "n/a" if kernel is None else f"{kernel:.0%}"
@@ -512,6 +672,8 @@ def _render_scan(
             f"?:{sev['UNKNOWN']})  [bold]Unique CVEs:[/] {cve.unique_cves}  "
             f"[bold]Cache:[/] {cve.cache_hits} hit / {cve.cache_misses} miss"
         )
+    if outcome.policy is not None:
+        summary += "\n" + _policy_summary(outcome.policy)
     out.print(Panel(summary, title=f"deb-sec-audit {__version__}", expand=False))
 
     checks = Table(title="Hardening controls", show_lines=False)
@@ -521,9 +683,7 @@ def _render_scan(
     checks.add_column("Expected", overflow="fold")
     checks.add_column("Actual", overflow="fold")
     checks.add_column("Evidence", style="dim", overflow="fold")
-    for c in sorted(
-        hardening.checks, key=lambda c: ({FAIL: 0, PASS: 1, SKIP: 2}[c.status], c.control_id)
-    ):
+    for c in sorted(hardening.checks, key=lambda c: (STATUS_ORDER[c.status], c.control_id)):
         style = STATUS_STYLE[c.status]
         checks.add_row(
             f"[{style}]{c.status}[/]",
@@ -612,6 +772,16 @@ def _render_scan(
 
     for note in [*hardening.notes, *_cve_messages(cve), *notes]:
         out.print(f"[dim]- {escape(note)}[/]")
+
+
+def _policy_summary(outcome: PolicyOutcome) -> str:
+    waived = len(outcome.waived_controls) + len(outcome.waived_advisories)
+    parts = [f"{waived} waived", f"{len(outcome.disabled)} switched off"]
+    if outcome.expired:
+        parts.append(f"[bold red]{len(outcome.expired)} expired waiver(s)[/]")
+    if outcome.expiring_soon:
+        parts.append(f"[yellow]{len(outcome.expiring_soon)} expiring soon[/]")
+    return f"[bold]Policy:[/] {escape(outcome.policy.path)}  " + ", ".join(parts)
 
 
 def _os_patch_summary(cve: CVEScanResult) -> str:
@@ -775,3 +945,196 @@ def clear_cache(ctx: typer.Context, cache_db: CacheOption = None) -> None:
 
 if __name__ == "__main__":  # pragma: no cover
     app()
+
+
+# --------------------------------------------------------------------------------------
+# policy, monitor, schedule
+# --------------------------------------------------------------------------------------
+
+
+@app.command("init-policy")
+def init_policy(
+    path: Annotated[
+        Path, typer.Argument(help="Where to write the policy template.", dir_okay=False)
+    ] = Path("deb-sec-audit.toml"),
+    force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
+) -> None:
+    """Write a commented policy template: thresholds, switched-off controls, waivers."""
+    if path.exists() and not force:
+        err.print(f"[bold red]{escape(str(path))} already exists[/] (use --force to replace it)")
+        raise typer.Exit(EXIT_ERROR)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(TEMPLATE, encoding="utf-8", newline="\n")
+    out.print(
+        f"Policy template written to {escape(str(path))}. Edit it, then run:\n"
+        f"  deb-sec-audit scan --policy {escape(str(path))}"
+    )
+
+
+@app.command()
+def monitor(
+    ctx: typer.Context,
+    state_dir: Annotated[
+        Path,
+        typer.Option(
+            "--state-dir",
+            metavar="DIR",
+            help="Where reports, the baseline and history.jsonl are kept.",
+            file_okay=False,
+        ),
+    ],
+    policy_file: PolicyOption = None,
+    keep: Annotated[
+        int, typer.Option("--keep", min=1, help="How many runs of reports to keep.")
+    ] = DEFAULT_KEEP,
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Use only the local advisory cache.")
+    ] = False,
+    skip_cve: Annotated[bool, typer.Option("--skip-cve", help="Skip CVE scanning.")] = False,
+    os_log: Annotated[
+        bool,
+        typer.Option(
+            "--os-log/--no-os-log",
+            help="Write a summary line to syslog or the Windows event log.",
+        ),
+    ] = True,
+    fail_on_drift: Annotated[
+        bool, typer.Option("--fail-on-drift", help=f"Exit {EXIT_DRIFT} when drift is found.")
+    ] = False,
+    fail_on_critical: Annotated[
+        bool,
+        typer.Option("--fail-on-critical", help=f"Exit {EXIT_CRITICAL} on any CRITICAL risk."),
+    ] = False,
+    sshd_t: Annotated[
+        bool, typer.Option("--sshd-t/--no-sshd-t", help="Prefer 'sshd -T' when permitted.")
+    ] = True,
+    cache_db: CacheOption = None,
+) -> None:
+    """One scheduled scan: store reports, compare with the baseline, log a summary.
+
+    The first run saves the baseline (the known-good state); every later run is
+    diffed against it. Run it from cron, a systemd timer, launchd or Task Scheduler
+    ('deb-sec-audit schedule' writes the installer).
+    """
+    policy = _load_policy(policy_file)
+    system = current_system()
+    os_info = parse_os_release(Path("/etc/os-release")) if system == "linux" else {}
+    host = detect_platform(os_info, system)
+    if not host.supported:
+        err.print(f"[bold red]Monitoring runs on Linux, Windows and macOS, not {system}[/]")
+        raise typer.Exit(EXIT_ERROR)
+    outcome = _run_scan(
+        host,
+        socket.gethostname(),
+        os_info,
+        offline=offline,
+        skip_cve=skip_cve,
+        cache_db=cache_db,
+        sshd_t=sshd_t,
+        proc_root=DEFAULT_PROC,
+        sys_root=DEFAULT_SYS,
+        policy=policy,
+        console=err,
+    )
+    report = _report(outcome)
+    try:
+        summary = record_run(
+            state_dir,
+            report,
+            _snapshot(outcome),
+            _sarif(outcome),
+            render_html(report),
+            keep=keep,
+        )
+    except (OSError, SnapshotError) as exc:
+        err.print(f"[bold red]Cannot update {escape(str(state_dir))}:[/] {escape(str(exc))}")
+        raise typer.Exit(EXIT_ERROR) from exc
+    if os_log:
+        problem = log_to_os(summary, host.system)
+        if problem:
+            err.print(f"[dim]- {escape(problem)}[/]")
+    # One unwrapped line each: this output ends up in cron mail, journald or task history.
+    out.print(escape(summary.message()), soft_wrap=True)
+    out.print(f"Reports: {escape(str(state_dir / 'latest.html'))}", soft_wrap=True)
+    if fail_on_critical and outcome.correlation.has_critical:
+        raise typer.Exit(EXIT_CRITICAL)
+    if fail_on_drift and summary.drift:
+        raise typer.Exit(EXIT_DRIFT)
+
+
+@app.command()
+def schedule(
+    at: Annotated[
+        str, typer.Option("--time", metavar="HH:MM", help="Daily run time (local, 24-hour).")
+    ] = "03:00",
+    state_dir: Annotated[
+        str | None,
+        typer.Option(
+            "--state-dir",
+            metavar="DIR",
+            help="Where the job keeps reports (default: a system directory for this OS).",
+        ),
+    ] = None,
+    policy_file: Annotated[
+        Path | None,
+        typer.Option("--policy", metavar="FILE", help="Policy file the job uses.", dir_okay=False),
+    ] = None,
+    target: Annotated[
+        str | None,
+        typer.Option(
+            "--for",
+            metavar="OS",
+            help="Generate for linux, windows or macos instead of this computer.",
+        ),
+    ] = None,
+    out_path: Annotated[
+        Path | None,
+        typer.Option("--out", metavar="PATH", help="Where to write the installer.", dir_okay=False),
+    ] = None,
+    offline: Annotated[
+        bool,
+        typer.Option("--offline", help="The job uses only the local cache (air-gapped hosts)."),
+    ] = False,
+    skip_cve: Annotated[
+        bool, typer.Option("--skip-cve", help="The job skips CVE scanning.")
+    ] = False,
+) -> None:
+    """Write a dry-run-by-default installer that runs 'monitor' every day.
+
+    Linux: systemd timer. macOS: launchd daemon. Windows: Task Scheduler (as SYSTEM).
+    """
+    aliases = {"macos": "darwin", "mac": "darwin", "darwin": "darwin"}
+    system = aliases.get((target or "").lower(), (target or current_system()).lower())
+    if system not in DEFAULT_STATE_DIR:
+        err.print("[bold red]--for must be linux, windows or macos[/]")
+        raise typer.Exit(EXIT_ERROR)
+    if policy_file is not None:
+        _load_policy(policy_file)  # refuse to schedule a broken policy
+    here = target is None or system == current_system()
+    # The job must find this exact installation, so use this interpreter when possible.
+    program = [sys.executable, "-m", "deb_sec_audit"] if here else ["deb-sec-audit"]
+    policy = str(policy_file.resolve()) if policy_file is not None and here else None
+    if policy_file is not None and not here:
+        policy = str(policy_file)
+    directory = state_dir or DEFAULT_STATE_DIR[system]
+    extra = [flag for flag, on in (("--offline", offline), ("--skip-cve", skip_cve)) if on]
+    try:
+        name, script = generate_schedule(
+            system, monitor_command(program, directory, policy, extra), at, directory
+        )
+    except ScheduleError as exc:
+        err.print(f"[bold red]{escape(str(exc))}[/]")
+        raise typer.Exit(EXIT_ERROR) from exc
+    path = out_path or Path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if system == "windows":
+        path.write_text(script, encoding="utf-8-sig", newline="\r\n")
+        run = f"powershell -NoProfile -ExecutionPolicy Bypass -File {path} -Apply"
+    else:
+        path.write_text(script, encoding="utf-8", newline="\n")
+        run = f"sudo bash {path} --apply"
+    dry = run.removesuffix(" -Apply").removesuffix(" --apply")
+    out.print(
+        f"Schedule installer written to {escape(str(path))}. It is dry-run by default:\n"
+        f"  review:  {escape(dry)}\n  install: {escape(run)}"
+    )

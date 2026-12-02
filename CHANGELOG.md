@@ -4,6 +4,64 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-02
+
+### Added
+
+- **Organisation policy file** (`scan --policy FILE`, or `DEB_SEC_AUDIT_POLICY`; TOML;
+  `deb-sec-audit init-policy` writes a commented template).
+  - `[limits]` changes the numeric thresholds: Windows password length, lockout
+    threshold, patch age and signature age; the macOS screen-lock delay; and SSH
+    `MaxAuthTries`. The remediation scripts set the policy values too.
+  - `[controls] disabled` switches controls off; they are reported as `SKIP` and left
+    out of the score. `*` and `?` wildcards work.
+  - `[[waivers]]` accepts the risk of one failing control, or one CVE or advisory, with
+    a required reason and expiry date (and an optional owner):
+    - a waived control is reported as the new status `WAIVED`, left out of the score
+      and the remediation script, and suppressed in SARIF (`external` / `accepted`);
+    - a waived CVE leaves the risk ranking and `--fail-on-critical`;
+    - expired waivers count again, waivers expiring within 14 days are flagged, and
+      entries that matched nothing are listed.
+  - Unknown keys, missing reasons or expiry dates, and out-of-range values are errors
+    (exit 3), so a typo cannot weaken a policy. Files with a UTF-8 BOM load.
+  - The JSON report gains a `policy` section.
+- **HTML report** (`scan --html-out FILE`): one self-contained page with summary cards,
+  "What to fix first", OS updates, failed and waived controls with their fixes,
+  vulnerabilities with advisory links, the policy and the listening sockets.
+  - No JavaScript and nothing loaded from the internet.
+  - Works in light and dark mode and prints cleanly.
+  - Untrusted text is escaped, and only `http(s)` links are rendered.
+- **`deb-sec-audit monitor --state-dir DIR`**: the scheduled form of `scan`.
+  - The first run saves a baseline, and later runs are diffed against it. A damaged
+    baseline is an error, never replaced.
+  - Each run keeps JSON, HTML, SARIF and drift reports, plus `latest.*` and one
+    `history.jsonl` line, and rotates old runs (`--keep`).
+  - It writes a summary to syslog (`logger`) or the Windows event log (`eventcreate`,
+    event 100 / 101).
+  - `--fail-on-drift` and `--fail-on-critical` exit codes. The state directory is
+    created with mode 0750.
+- **`deb-sec-audit schedule`**: writes a dry-run-by-default installer for a daily
+  `monitor` run, as root or SYSTEM:
+  - **Linux:** a systemd service and timer (a crontab line when there is no systemd);
+  - **macOS:** a launchd daemon, with a bash 3.2 compatible installer;
+  - **Windows:** a Task Scheduler task, with the state folder restricted to
+    Administrators and SYSTEM.
+
+  `--apply` / `-Apply` installs it and `--remove` / `-Remove` uninstalls it.
+  `--offline` and `--skip-cve` pass through to the job, and `--for` targets another OS.
+- **`python -m deb_sec_audit`** entry point, which the scheduled jobs use.
+- **CI:**
+  - On every push, the Windows, macOS and Ubuntu runners install the daily schedule for
+    real, run it once as SYSTEM or root, check its report, and remove it again.
+  - The policy, HTML and `monitor` commands also run live on those runners.
+- **`generated_at`** timestamp in the JSON report.
+
+### Changed
+
+- `hardening.Limits` carries the configurable thresholds through every evaluator and
+  the remediation generators; the defaults are unchanged.
+- The score, the kernel pass ratio and the summary counts leave `WAIVED` controls out.
+
 ## [0.5.1] - 2026-12-02
 
 ### Added

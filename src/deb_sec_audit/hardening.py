@@ -25,6 +25,8 @@ from deb_sec_audit.platforms import EXPECTED_MAC, FAMILY_DEBIAN, UPDATE_MECHANIS
 PASS = "PASS"
 FAIL = "FAIL"
 SKIP = "SKIP"
+#: A failing control whose risk a policy file accepts until a date (see :mod:`policy`).
+WAIVED = "WAIVED"
 
 DEFAULT_PROC = Path("/proc")
 DEFAULT_SYS = Path("/sys")
@@ -36,6 +38,30 @@ DEFAULT_UNATTENDED_BIN = Path("/usr/bin/unattended-upgrade")
 # --------------------------------------------------------------------------------------
 # Data model
 # --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Numeric thresholds a policy file may change; the defaults are CIS-style values."""
+
+    #: ``win.password.min-length``: minimum password length.
+    password_min_length: int = 14
+    #: ``win.lockout.threshold``: most invalid attempts before lockout (1..N passes).
+    lockout_threshold_max: int = 5
+    #: ``win.updates.recent``: newest installed update at most this many days old.
+    patch_max_age_days: int = 45
+    #: ``win.antivirus.signatures``: Defender signatures at most this many days old.
+    signature_max_age_days: int = 7
+    #: ``mac.screenlock``: password required within this many seconds.
+    screen_lock_max_delay: int = 5
+    #: ``ssh.MaxAuthTries``: at most this many authentication attempts.
+    ssh_max_auth_tries: int = 4
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+DEFAULT_LIMITS = Limits()
 
 
 @dataclass(frozen=True)
@@ -177,12 +203,16 @@ class HardeningReport:
         return sum(1 for c in self.checks if c.status == SKIP)
 
     @property
+    def waived(self) -> int:
+        return sum(1 for c in self.checks if c.status == WAIVED)
+
+    @property
     def score(self) -> float | None:
         return compute_score(self.checks)
 
     def category_pass_ratio(self, category: str) -> float | None:
         """Fraction of evaluated controls in ``category`` that pass; ``None`` if none ran."""
-        evaluated = [c for c in self.checks if c.category == category and c.status != SKIP]
+        evaluated = [c for c in self.checks if c.category == category and c.status in (PASS, FAIL)]
         if not evaluated:
             return None
         return sum(1 for c in evaluated if c.status == PASS) / len(evaluated)
@@ -193,6 +223,7 @@ class HardeningReport:
             "passed": self.passed,
             "failed": self.failed,
             "skipped": self.skipped,
+            "waived": self.waived,
             "kernel_pass_ratio": self.category_pass_ratio("kernel"),
             "checks": [c.to_dict() for c in self.checks],
             "sockets": [s.to_dict() for s in self.sockets],
@@ -207,7 +238,10 @@ class HardeningReport:
 
 
 def compute_score(checks: Iterable[CheckResult]) -> float | None:
-    """Percentage of evaluated (non-skipped) controls that pass, rounded to 0.1."""
+    """Percentage of evaluated controls that pass, rounded to 0.1.
+
+    Skipped controls and waived ones (accepted risks) are left out.
+    """
     evaluated = [c for c in checks if c.status in (PASS, FAIL)]
     if not evaluated:
         return None
@@ -498,7 +532,10 @@ def _sshd_norm(value: str) -> str:
 
 
 def check_sshd(
-    config_path: Path = DEFAULT_SSHD_CONFIG, *, runner: CommandRunner | None = None
+    config_path: Path = DEFAULT_SSHD_CONFIG,
+    *,
+    runner: CommandRunner | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> list[CheckResult]:
     """Evaluate SSH daemon controls; skipped entirely if the config is absent.
 
@@ -511,7 +548,7 @@ def check_sshd(
                 control_id=f"ssh.{SSHD_CANONICAL[k]}",
                 category="ssh",
                 title=f"sshd {SSHD_CANONICAL[k]}",
-                expected=_ssh_expected(k),
+                expected=_ssh_expected(k, limits),
                 actual=None,
                 status=SKIP,
                 remediation="sshd_config not found (OpenSSH server not installed?)",
@@ -554,10 +591,10 @@ def check_sshd(
                 control_id=f"ssh.{canonical}",
                 category="ssh",
                 title=f"sshd {canonical}",
-                expected=_ssh_expected(key),
+                expected=_ssh_expected(key, limits),
                 actual=actual,
-                status=PASS if _ssh_value_ok(key, value) else FAIL,
-                remediation=f"Set '{canonical} {_ssh_fix_value(key)}' in sshd_config",
+                status=PASS if _ssh_value_ok(key, value, limits) else FAIL,
+                remediation=f"Set '{canonical} {_ssh_fix_value(key, limits)}' in sshd_config",
                 severity=SSHD_SEVERITY[key],
                 evidence=evidence,
                 location=directive.path if directive else _posix(config_path),
@@ -567,32 +604,32 @@ def check_sshd(
     return results
 
 
-def _ssh_expected(key: str) -> str:
+def _ssh_expected(key: str, limits: Limits = DEFAULT_LIMITS) -> str:
     return {
         "permitrootlogin": "no",
         "passwordauthentication": "no",
         "x11forwarding": "no",
         "permitemptypasswords": "no",
-        "maxauthtries": "<= 4",
+        "maxauthtries": f"<= {limits.ssh_max_auth_tries}",
         "clientaliveinterval": "> 0",
     }[key]
 
 
-def _ssh_fix_value(key: str) -> str:
+def _ssh_fix_value(key: str, limits: Limits = DEFAULT_LIMITS) -> str:
     return {
-        "maxauthtries": "4",
+        "maxauthtries": str(limits.ssh_max_auth_tries),
         "clientaliveinterval": "300",
     }.get(key, "no")
 
 
-def _ssh_value_ok(key: str, value: str) -> bool:
+def _ssh_value_ok(key: str, value: str, limits: Limits = DEFAULT_LIMITS) -> bool:
     value = value.strip().lower()
     if key in ("maxauthtries", "clientaliveinterval"):
         match = re.match(r"^(\d+)", value)
         if not match:
             return False
         number = int(match.group(1))
-        return number <= 4 if key == "maxauthtries" else number > 0
+        return number <= limits.ssh_max_auth_tries if key == "maxauthtries" else number > 0
     return value == "no"
 
 
@@ -1895,16 +1932,18 @@ def run_hardening_audit(
     runner: CommandRunner = run_command,
     use_sshd_t: bool = True,
     family: str = FAMILY_DEBIAN,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> HardeningReport:
     """Run every hardening check for a distribution ``family``.
 
     Never raises on missing files or binaries. ``family`` selects the MAC module
     expected by default and the automatic-update mechanism (see :mod:`platforms`).
+    ``limits`` carries the thresholds a policy file may change.
     """
     report = HardeningReport()
     report.checks.extend(check_sysctl(proc_root))
 
-    ssh_checks = check_sshd(sshd_config, runner=runner if use_sshd_t else None)
+    ssh_checks = check_sshd(sshd_config, runner=runner if use_sshd_t else None, limits=limits)
     report.checks.extend(ssh_checks)
     if (
         use_sshd_t

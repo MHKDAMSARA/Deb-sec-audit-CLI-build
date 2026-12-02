@@ -86,7 +86,7 @@ def test_scan_on_windows_runs_native_controls(
     report = test_windows.failing_report()
     fake = test_os_cve.FakeAdvisories()
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
-    monkeypatch.setattr(cli_module, "run_windows_audit", lambda: report)
+    monkeypatch.setattr(cli_module, "run_windows_audit", lambda **_: report)
     monkeypatch.setattr(
         cli_module,
         "scan_windows",
@@ -146,7 +146,7 @@ def test_windows_remediation_note_suggests_ps1_extension(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
-    monkeypatch.setattr(cli_module, "run_windows_audit", test_windows.failing_report)
+    monkeypatch.setattr(cli_module, "run_windows_audit", lambda **_: test_windows.failing_report())
     result = CliRunner().invoke(
         app, ["scan", "--json", "--remediate-out", str(tmp_path / "remediate.sh")]
     )
@@ -160,7 +160,7 @@ def test_scan_on_macos_runs_native_controls(
     root = test_macos.hardened_root(tmp_path / "root")
     calls: list[bool] = []
 
-    def fake_audit(*, use_sshd_t: bool = True) -> object:
+    def fake_audit(*, use_sshd_t: bool = True, **_: object) -> object:
         calls.append(use_sshd_t)
         return test_macos.audit(root, is_root=False)
 

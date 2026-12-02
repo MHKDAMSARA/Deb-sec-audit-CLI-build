@@ -1,0 +1,424 @@
+"""Scheduled monitoring, the schedule installers and the policy/HTML CLI options."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+from typer.testing import CliRunner
+
+import test_os_cve
+import test_windows
+from conftest import FakeRunner, ok
+from deb_sec_audit import cli as cli_module
+from deb_sec_audit._utils import CommandResult
+from deb_sec_audit.cli import app
+from deb_sec_audit.hardening import HardeningReport
+from deb_sec_audit.monitor import RunSummary, log_to_os, record_run, rotate
+from deb_sec_audit.schedule import (
+    LAUNCHD_LABEL,
+    UNIT,
+    ScheduleError,
+    _windows_arguments,
+    generate,
+    monitor_command,
+    parse_time,
+)
+from deb_sec_audit.windows_cve import scan_windows
+
+STATE = "/var/lib/deb sec audit"  # a space, so quoting is exercised
+ARGV = monitor_command(["/opt/venv/bin/python", "-m", "deb_sec_audit"], STATE, "/etc/dsa/org.toml")
+
+
+def summary(**values: Any) -> RunSummary:
+    base: dict[str, Any] = {
+        "time": "t",
+        "score": 90.0,
+        "failed": 1,
+        "waived": 0,
+        "open_cves": 0,
+        "exploited": 0,
+        "critical": 0,
+        "max_r_eff": None,
+    }
+    base.update(values)
+    return RunSummary(**base)
+
+
+# --------------------------------------------------------------------------------------
+# record_run, rotation and the OS log
+# --------------------------------------------------------------------------------------
+
+
+def make_report(stamp: str, score: float = 90.0) -> dict[str, Any]:
+    return {
+        "generated_at": stamp,
+        "hardening": {"score": score, "failed": 1, "waived": 0},
+        "cve": {"unique_cves": 3, "exploited_cves": ["CVE-2026-0002"]},
+        "correlation": {"counts": {"CRITICAL": 1}, "max_effective_score": 9.5},
+    }
+
+
+def snapshot(status: str = "PASS") -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "score": 90.0,
+        "cve_scanned": True,
+        "controls": {"win.rdp.nla": {"status": status, "actual": "on", "expected": "on"}},
+        "listening": {},
+        "vulnerabilities": {},
+    }
+
+
+SARIF = {"$schema": "x", "version": "2.1.0", "runs": []}
+
+
+def test_first_run_creates_the_baseline_then_runs_are_diffed(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    first = record_run(
+        state, make_report("2026-12-01T03:00:00+00:00"), snapshot(), SARIF, "<html>1</html>"
+    )
+    assert first.baseline_created and first.drift is None
+    assert first.message().endswith("baseline created")
+    same = record_run(
+        state, make_report("2026-12-02T03:00:00+00:00"), snapshot(), SARIF, "<html>2</html>"
+    )
+    assert same.drift is False and same.message().endswith("no drift")
+    changed = record_run(
+        state, make_report("2026-12-03T03:00:00+00:00"), snapshot("FAIL"), SARIF, "<html>3</html>"
+    )
+    assert changed.drift is True and changed.drift_counts["controls"] == 1
+    assert "DRIFT: controls 1" in changed.message()
+
+    assert (state / "latest.html").read_text(encoding="utf-8") == "<html>3</html>"
+    assert json.loads((state / "latest.json").read_text(encoding="utf-8"))[
+        "generated_at"
+    ].startswith("2026-12-03")
+    lines = [json.loads(x) for x in (state / "history.jsonl").read_text("utf-8").splitlines()]
+    assert [x["baseline_created"] for x in lines] == [True, False, False]
+    assert lines[-1]["report"] == "reports/20261203T030000Z.json"
+    assert lines[-1]["exploited"] == 1 and lines[-1]["critical"] == 1
+    drift = json.loads((state / "reports" / "20261203T030000Z.drift.json").read_text("utf-8"))
+    assert drift["drift"] is True
+
+
+def test_damaged_baseline_is_an_error_not_replaced(tmp_path: Path) -> None:
+    from deb_sec_audit.drift import SnapshotError
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "baseline.json").write_text("not json", encoding="utf-8")
+    with pytest.raises(SnapshotError):
+        record_run(state, make_report("2026-12-01T03:00:00+00:00"), snapshot(), SARIF, "x")
+    assert (state / "baseline.json").read_text(encoding="utf-8") == "not json"
+
+
+def test_rotation_keeps_the_newest_runs(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    for day in range(1, 6):
+        record_run(
+            state,
+            make_report(f"2026-12-0{day}T03:00:00+00:00"),
+            snapshot(),
+            SARIF,
+            "x",
+            keep=2,
+        )
+    stamps = sorted({p.name.split(".")[0] for p in (state / "reports").iterdir()})
+    assert stamps == ["20261204T030000Z", "20261205T030000Z"]
+    assert len((state / "history.jsonl").read_text("utf-8").splitlines()) == 5  # history stays
+    assert rotate(state / "reports", 1) == ["20261204T030000Z"]
+
+
+def test_os_log_commands_and_failures() -> None:
+    runner = FakeRunner({("logger",): ok(""), ("eventcreate",): ok("SUCCESS")})
+    assert log_to_os(summary(), "linux", runner) is None
+    assert runner.calls[-1][:5] == ("logger", "-t", "deb-sec-audit", "-p", "user.notice")
+    assert log_to_os(summary(drift=True), "darwin", runner) is None
+    assert runner.calls[-1][4] == "user.warning"
+    assert log_to_os(summary(exploited=1), "windows", runner) is None
+    win = runner.calls[-1]
+    assert win[:7] == ("eventcreate", "/L", "APPLICATION", "/SO", "deb-sec-audit", "/T", "WARNING")
+    assert win[8] == "101"
+    denied = FakeRunner({("eventcreate",): CommandResult(1, "", "ERROR: Access is denied.")})
+    assert "needs Administrator" in (log_to_os(summary(), "windows", denied) or "")
+    assert "not available" in (log_to_os(summary(), "linux", FakeRunner({})) or "")
+
+
+# --------------------------------------------------------------------------------------
+# Schedule installers
+# --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"), [("03:00", (3, 0)), ("7:05", (7, 5)), ("23:59", (23, 59))]
+)
+def test_parse_time(text: str, expected: tuple[int, int]) -> None:
+    assert parse_time(text) == expected
+
+
+@pytest.mark.parametrize("text", ["24:00", "3pm", "03:60", ""])
+def test_parse_time_rejects(text: str) -> None:
+    with pytest.raises(ScheduleError):
+        parse_time(text)
+
+
+def test_linux_installer_has_service_timer_and_quoting() -> None:
+    name, script = generate("linux", ARGV, "02:30", STATE)
+    assert name == "install-schedule.sh"
+    assert f"/etc/systemd/system/{UNIT}.timer" in script
+    assert "OnCalendar=*-*-* 02:30:00" in script and "Persistent=true" in script
+    assert (
+        'ExecStart="/opt/venv/bin/python" "-m" "deb_sec_audit" "monitor" "--state-dir" '
+        '"/var/lib/deb sec audit" "--policy" "/etc/dsa/org.toml"'
+    ) in script
+    assert "STATE_DIR='/var/lib/deb sec audit'" in script
+    assert "DRY-RUN mode" in script and "systemctl enable --now" in script
+    assert "$(cat <<" not in script  # bash 3.2 safe
+
+
+def test_macos_installer_is_a_launchd_plist() -> None:
+    _, script = generate("darwin", ARGV, "04:15", "/Library/Application Support/deb-sec-audit")
+    assert f"/Library/LaunchDaemons/{LAUNCHD_LABEL}.plist" in script
+    assert "<integer>4</integer>" in script and "<integer>15</integer>" in script
+    assert "<string>/opt/venv/bin/python</string>" in script
+    assert "launchctl bootstrap system" in script
+
+
+def test_windows_installer_and_argument_quoting() -> None:
+    argv = monitor_command(
+        [r"C:\Program Files\Python\python.exe", "-m", "deb_sec_audit"],
+        r"C:\ProgramData\deb-sec-audit\monitor",
+        r"C:\Policies\org's.toml",
+    )
+    name, script = generate("windows", argv, "03:00", r"C:\ProgramData\deb-sec-audit\monitor")
+    assert name == "install-schedule.ps1"
+    assert r"$Execute = 'C:\Program Files\Python\python.exe'" in script
+    assert "--policy C:\\Policies\\org''s.toml" in script  # PowerShell doubles the quote
+    assert "-UserId 'SYSTEM'" in script and "New-ScheduledTaskTrigger -Daily -At $At" in script
+    assert _windows_arguments(["a b", 'q"x', "end\\"]) == '"a b" "q\\"x" end\\'
+    assert _windows_arguments(["tail\\ space\\"]) == '"tail\\ space\\\\"'
+    with pytest.raises(ScheduleError):
+        generate("freebsd", argv, "03:00", "/x")
+
+
+def _bash() -> str | None:
+    if sys.platform == "win32":
+        git_bash = Path(r"C:\Program Files\Git\bin\bash.exe")
+        return str(git_bash) if git_bash.exists() else None
+    return "/bin/bash" if Path("/bin/bash").exists() else shutil.which("bash")
+
+
+@pytest.mark.skipif(_bash() is None, reason="bash not available")
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_bash_installers_parse_and_dry_run(system: str, tmp_path: Path) -> None:
+    _, script = generate(system, ARGV, "03:00", STATE)
+    path = tmp_path / "install.sh"
+    path.write_text(script, encoding="utf-8", newline="\n")
+    bash = _bash()
+    assert bash is not None
+    assert subprocess.run([bash, "-n", str(path)], capture_output=True, check=False).returncode == 0
+    dry = subprocess.run([bash, str(path)], capture_output=True, text=True, timeout=60, check=False)
+    assert dry.returncode == 0, dry.stderr
+    assert "DRY-RUN mode" in dry.stdout and "would write" in dry.stdout
+    assert ('"/var/lib/deb sec audit"' in dry.stdout) or ("<string>/var/lib" in dry.stdout)
+    wrong = subprocess.run([bash, str(path), "--bogus"], capture_output=True, check=False)
+    assert wrong.returncode == 2
+
+
+_POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+
+
+@pytest.mark.skipif(_POWERSHELL is None, reason="PowerShell not installed")
+def test_windows_installer_parses_and_dry_runs(tmp_path: Path) -> None:
+    argv = monitor_command(
+        [r"C:\Program Files\Python\python.exe", "-m", "deb_sec_audit"],
+        r"C:\ProgramData\deb-sec-audit\monitor",
+    )
+    _, script = generate("windows", argv, "03:00", r"C:\ProgramData\deb-sec-audit\monitor")
+    path = tmp_path / "install-schedule.ps1"
+    path.write_text(script, encoding="utf-8-sig", newline="\r\n")
+    assert _POWERSHELL is not None
+    parse = (
+        "$e = $null; $t = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+        f"'{path}', [ref]$t, [ref]$e); $e | ForEach-Object {{ $_.Message }}; exit $e.Count"
+    )
+    checked = subprocess.run(
+        [_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", parse],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    dry = subprocess.run(
+        [
+            _POWERSHELL,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "DRY-RUN mode" in dry.stdout and "daily at 03:00 as SYSTEM" in dry.stdout
+
+
+# --------------------------------------------------------------------------------------
+# CLI: init-policy, scan --policy --html-out, monitor, schedule
+# --------------------------------------------------------------------------------------
+
+
+def windows_cli(monkeypatch: pytest.MonkeyPatch, report_factory: Any = None) -> None:
+    fake = test_os_cve.FakeAdvisories()
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    monkeypatch.setattr(
+        cli_module,
+        "run_windows_audit",
+        report_factory or (lambda **kw: test_windows.failing_report()),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "scan_windows",
+        lambda target, cache, offline=False: scan_windows(
+            target, cache, client=fake.client(), offline=offline
+        ),
+    )
+    monkeypatch.setattr(cli_module, "_today", lambda: date(2026, 12, 1))
+
+
+def test_init_policy_writes_the_template_once(tmp_path: Path) -> None:
+    runner = CliRunner()
+    path = tmp_path / "org.toml"
+    assert runner.invoke(app, ["init-policy", str(path)]).exit_code == 0
+    assert "[limits]" in path.read_text(encoding="utf-8")
+    again = runner.invoke(app, ["init-policy", str(path)])
+    assert again.exit_code == 3 and "already exists" in " ".join(again.output.split())
+    assert runner.invoke(app, ["init-policy", str(path), "--force"]).exit_code == 0
+
+
+def test_scan_with_policy_and_html(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    windows_cli(monkeypatch)
+    policy = tmp_path / "org.toml"
+    policy.write_text(
+        "[limits]\npassword_min_length = 12\n\n"
+        '[[waivers]]\nid = "CVE-2026-0302"\nreason = "exploited client bug; SMB client '
+        'disabled by GPO"\nexpires = 2027-01-15\n',
+        encoding="utf-8",
+    )
+    html = tmp_path / "out" / "report.html"
+    result = CliRunner().invoke(
+        app, ["scan", "--json", "--policy", str(policy), "--html-out", str(html)]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["policy"]["limits"]["password_min_length"] == 12
+    assert [w["id"] for w in payload["policy"]["waived_advisories"]] == ["CVE-2026-0302"]
+    assert "CVE-2026-0302" not in payload["cve"]["exploited_cves"]
+    assert payload["generated_at"].endswith("+00:00")
+    page = html.read_text(encoding="utf-8")
+    assert "Security audit report:" in page and "CVE-2026-0302" in page  # listed as waived
+    assert any("HTML report written" in n for n in payload["notes"])
+
+
+def test_scan_rejects_an_invalid_policy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    windows_cli(monkeypatch)
+    bad = tmp_path / "bad.toml"
+    bad.write_text("[limits]\npasword_min_length = 12\n", encoding="utf-8")
+    result = CliRunner().invoke(app, ["scan", "--policy", str(bad)])
+    assert result.exit_code == 3
+    assert "pasword_min_length" in result.output
+
+
+def test_policy_from_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    windows_cli(monkeypatch)
+    policy = tmp_path / "env.toml"
+    policy.write_text('[controls]\ndisabled = ["win.rdp.nla"]\n', encoding="utf-8")
+    result = CliRunner().invoke(app, ["scan", "--json"], env={"DEB_SEC_AUDIT_POLICY": str(policy)})
+    payload = json.loads(result.output)
+    assert payload["policy"]["disabled_controls"] == ["win.rdp.nla"]
+
+
+def test_monitor_command_records_runs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    logged: list[RunSummary] = []
+    windows_cli(monkeypatch)
+    monkeypatch.setattr(cli_module, "log_to_os", lambda s, system: logged.append(s) or None)
+    state = tmp_path / "state"
+    runner = CliRunner()
+    first = runner.invoke(app, ["monitor", "--state-dir", str(state)])
+    assert first.exit_code == 0, first.output
+    assert "baseline created" in first.output
+    second = runner.invoke(app, ["monitor", "--state-dir", str(state), "--fail-on-critical"])
+    assert second.exit_code == 2  # the fake advisories include an exploited CVE
+    assert "no drift" in second.output
+    assert [s.baseline_created for s in logged] == [True, False]
+    assert (state / "latest.html").is_file() and (state / "baseline.json").is_file()
+
+    def drifted(**kw: Any) -> HardeningReport:
+        changed = test_windows.failing_report()
+        changed.checks = changed.checks[1:]  # a control disappeared
+        return changed
+
+    windows_cli(monkeypatch, drifted)
+    third = runner.invoke(app, ["monitor", "--state-dir", str(state), "--fail-on-drift"])
+    assert third.exit_code == 1 and "DRIFT" in third.output
+    off = runner.invoke(app, ["monitor", "--state-dir", str(state), "--no-os-log"])
+    assert off.exit_code == 0 and len(logged) == 3
+
+
+def test_schedule_command_writes_an_installer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    out = tmp_path / "install.sh"
+    policy = tmp_path / "org.toml"
+    policy.write_text("", encoding="utf-8")
+    result = CliRunner().invoke(
+        app,
+        ["schedule", "--time", "05:45", "--policy", str(policy), "--out", str(out)],
+    )
+    assert result.exit_code == 0, result.output
+    script = out.read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* 05:45:00" in script
+    assert f'"{sys.executable}" "-m" "deb_sec_audit" "monitor"'.replace("\\", "\\\\") in script
+    assert str(policy.resolve()).replace("\\", "\\\\") in script
+
+    win = tmp_path / "install.ps1"
+    other = CliRunner().invoke(app, ["schedule", "--for", "windows", "--out", str(win)])
+    assert other.exit_code == 0
+    assert win.read_bytes().startswith(b"\xef\xbb\xbf#Requires")
+    assert "$Execute = 'deb-sec-audit'" in win.read_text(encoding="utf-8-sig")
+    assert CliRunner().invoke(app, ["schedule", "--time", "25:00"]).exit_code == 3
+    assert CliRunner().invoke(app, ["schedule", "--for", "beos"]).exit_code == 3
+
+
+def test_schedule_passes_offline_and_skip_cve_to_the_job(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    out = tmp_path / "install.sh"
+    result = CliRunner().invoke(app, ["schedule", "--offline", "--skip-cve", "--out", str(out)])
+    assert result.exit_code == 0, result.output
+    assert '"--offline" "--skip-cve"' in out.read_text(encoding="utf-8")
+    text = " ".join(result.output.split())  # rich wraps long paths
+    assert "review: sudo bash" in text and "install: sudo bash" in text
+
+
+def test_monitor_state_directory_is_private(tmp_path: Path) -> None:
+    state = tmp_path / "new-state"
+    record_run(state, make_report("2026-12-01T03:00:00+00:00"), snapshot(), SARIF, "x")
+    if sys.platform != "win32":
+        assert state.stat().st_mode & 0o007 == 0  # nothing for "other" users
+    assert (state / "baseline.json").is_file()

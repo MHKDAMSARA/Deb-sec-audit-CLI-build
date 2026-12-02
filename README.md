@@ -174,7 +174,7 @@ user cache directory: `~/.cache` on Linux, `~/Library/Caches` on macOS and
 ```
                         ┌───────────────────────────────────────────┐
                         │   cli.py (typer) · banner.py · platforms  │
-                        │  scan · diff · cache-stats · clear-cache  │
+                        │ scan · monitor · schedule · diff · cache  │
                         └──────┬─────────────────────────┬──────────┘
           os-release → family, │                         │ package manager,
           MAC, update mechanism│                         │ OSV ecosystems
@@ -277,6 +277,10 @@ deb-sec-audit scan --sarif-out results.sarif     # SARIF v2.1.0 for GitHub Code 
 deb-sec-audit scan --fail-on-critical            # exit 2 if any CRITICAL effective risk
 deb-sec-audit scan --no-sshd-t                   # static sshd_config parsing only
 deb-sec-audit scan --save-baseline baseline.json --remediate-out remediate.sh
+deb-sec-audit scan --policy deb-sec-audit.toml   # your thresholds, waivers, switched-off controls
+deb-sec-audit scan --html-out report.html        # one self-contained HTML report
+deb-sec-audit monitor --state-dir DIR            # scheduled form: history, drift, OS log line
+deb-sec-audit schedule --time 03:00              # installer for a daily monitor run
 ```
 
 The same commands work in Windows cmd and PowerShell and on macOS. There, `scan` runs the
@@ -319,6 +323,112 @@ echo $?   # 0 = clean, 1 = drift detected, 3 = invalid input
 
 It ignores timestamps, hostnames and the distro metadata. A control that is `SKIP` in
 either snapshot is not counted as drift.
+
+### Organisation policy: thresholds, waivers, switched-off controls
+
+Every company has its own rules. A policy file adapts the checks to them, and keeps
+every exception visible and time-limited:
+
+```bash
+deb-sec-audit init-policy deb-sec-audit.toml     # commented template
+deb-sec-audit scan --policy deb-sec-audit.toml   # or DEB_SEC_AUDIT_POLICY=deb-sec-audit.toml
+```
+
+```toml
+[limits]
+password_min_length = 12        # Windows win.password.min-length (default 14)
+lockout_threshold_max = 10      # Windows win.lockout.threshold (default 5)
+patch_max_age_days = 30         # Windows win.updates.recent (default 45)
+signature_max_age_days = 7      # Windows win.antivirus.signatures
+screen_lock_max_delay = 5       # macOS mac.screenlock, seconds
+ssh_max_auth_tries = 4          # Linux and macOS ssh.MaxAuthTries
+
+[controls]
+disabled = ["win.accounts.administrator", "mac.sharing.*"]   # wildcards * and ?
+
+[[waivers]]
+id = "win.bitlocker.system"     # a control id, or a CVE / advisory id
+reason = "Windows Home has no BitLocker; lab laptop without customer data"
+expires = 2027-03-31
+owner = "it-team"               # optional
+```
+
+- **Limits** change the thresholds of those controls. The remediation scripts set the
+  policy values too, for example `net accounts /minpwlen:12`.
+- **Disabled** controls are reported as `SKIP` ("disabled by policy") and left out of the
+  score.
+- **A waived control** is reported as `WAIVED`, with its reason and expiry date in the
+  evidence. It is left out of the score and the remediation script, and SARIF marks
+  it as an accepted suppression.
+- **A waived CVE** leaves the risk ranking and `--fail-on-critical`, and is listed in the
+  report's `policy` section.
+- **Expired waivers** count as failures again. A waiver ending within 14 days is flagged.
+  Policy entries that matched nothing on this computer are listed, so one file can
+  serve Linux, Windows and macOS.
+- **Strict validation.** A typo (`pasword_min_length`), a missing reason or expiry, or
+  an out-of-range number stops the scan with exit code 3, so a policy can never be
+  weakened silently.
+- **Encoding.** Files saved with a UTF-8 BOM (Windows PowerShell 5.1, older Notepad)
+  are fine.
+
+### HTML report
+
+```bash
+deb-sec-audit scan --html-out report.html
+```
+
+One self-contained file for people who don't use a terminal:
+- summary cards and a "What to fix first" list;
+- OS updates, failed and waived controls with their fixes;
+- every vulnerability with links to its advisory, and the policy in force.
+
+It has no JavaScript and loads nothing from the internet, so it opens offline and in
+email, works in light and dark mode, and prints cleanly to PDF. It is rendered from
+the same data as `--json`. Every value from the scanned computer or an advisory feed is
+escaped, and only `http(s)` links are made clickable.
+
+### Scheduled scans
+
+`monitor` is the scheduled form of `scan`. Each run keeps history, compares with the
+known-good state and writes one line to the operating system's log:
+
+```bash
+deb-sec-audit monitor --state-dir /var/lib/deb-sec-audit [--policy FILE] [--keep 30]
+```
+
+```
+STATE_DIR/
+  baseline.json            saved by the first run (the known-good state); replace it to re-baseline
+  latest.json .html .sarif the newest report
+  reports/<UTC time>.*     every run (the newest --keep runs are kept), plus a .drift.json
+  history.jsonl            one summary line per run: score, failures, open CVEs, exploited, drift
+```
+
+The log line goes to syslog through `logger` on Linux and macOS, and to the Windows
+Application event log through `eventcreate`: source `deb-sec-audit`, event 100 when
+all is well, 101 when there is drift, a CRITICAL risk or an exploited CVE. That makes
+it easy to forward to a SIEM. `--fail-on-drift` and `--fail-on-critical` also turn
+them into exit codes. The state directory is created readable by its owner and group
+only.
+
+`schedule` writes the installer that runs `monitor` every day as root or SYSTEM:
+
+```bash
+deb-sec-audit schedule --time 03:00 [--policy FILE] [--state-dir DIR] [--offline | --skip-cve]
+bash install-schedule.sh              # dry-run: shows exactly what would be installed
+sudo bash install-schedule.sh --apply # install;  --remove uninstalls (reports are kept)
+```
+
+| OS | What is installed |
+|----|-------------------|
+| Linux | `deb-sec-audit-monitor.service` + `.timer` (systemd, `Persistent=true`, 15-minute random delay); without systemd, the crontab line to use instead |
+| macOS | `/Library/LaunchDaemons/io.github.mhkdamsara.deb-sec-audit.monitor.plist` (launchd, bash 3.2 compatible installer) |
+| Windows | Task Scheduler task "deb-sec-audit daily scan" running as SYSTEM, from `install-schedule.ps1 -Apply` in an elevated PowerShell (`-Remove` uninstalls). The state folder is restricted to Administrators and SYSTEM. |
+
+The job runs the same Python installation that wrote the installer
+(`python -m deb_sec_audit monitor ...`), so it works from a virtualenv or pipx too.
+`--for linux|windows|macos` writes an installer for another computer instead; that one
+runs `deb-sec-audit` from the `PATH`.
 
 ### GitHub Code Scanning (SARIF)
 
@@ -654,11 +764,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v0.5.1
+      A U D I T   v0.6.0
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 0.5.1 ─────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 0.6.0 ─────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9                                                           │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 2 skipped)  Kernel CIS: 57%            │
@@ -695,7 +805,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 0.5.1 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 0.6.0 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
@@ -795,7 +905,10 @@ publishes ports.
 |---------|------|---------|
 | `scan` | 0 | completed (on an OS other than Linux, Windows or macOS: platform notice shown) |
 | `scan --fail-on-critical` | 2 | at least one CRITICAL effective risk |
+| `scan --policy` / `monitor --policy` | 3 | the policy file is missing or invalid (the message says where) |
 | `diff` | 0 / 1 / 3 | clean / drift detected / unreadable or invalid snapshot |
+| `monitor` | 0 / 1 / 2 / 3 | done / drift with `--fail-on-drift` / CRITICAL risk with `--fail-on-critical` / state directory or baseline unusable |
+| `schedule`, `init-policy` | 0 / 3 | written / invalid option or existing file |
 
 ## Development
 

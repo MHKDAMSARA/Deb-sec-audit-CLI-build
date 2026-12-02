@@ -33,10 +33,12 @@ from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import (
     APT_UNATTENDED_KEY,
     APT_UPDATE_KEY,
+    DEFAULT_LIMITS,
     FAIL,
     SSHD_CANONICAL,
     SYSCTL_CONTROLS,
     CheckResult,
+    Limits,
     _ssh_fix_value,
 )
 from deb_sec_audit.macos import SOCKETFILTERFW, UPDATE_CONTROLS
@@ -152,13 +154,15 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
     return lines
 
 
-def _ssh_section(failed: Sequence[CheckResult], system: str = "linux") -> list[str]:
+def _ssh_section(
+    failed: Sequence[CheckResult], system: str = "linux", limits: Limits = DEFAULT_LIMITS
+) -> list[str]:
     canonical = {f"ssh.{v}": v for v in SSHD_CANONICAL.values()}
     keys = [canonical[c.control_id] for c in failed if c.control_id in canonical]
     if not keys:
         return []
     lower = {v: k for k, v in SSHD_CANONICAL.items()}
-    settings = [f"{k} {_ssh_fix_value(lower[k])}" for k in keys]
+    settings = [f"{k} {_ssh_fix_value(lower[k], limits)}" for k in keys]
     body = "\\n".join(["# Managed by deb-sec-audit", *settings])
     # sshd honours the first occurrence of a keyword, so prepending overrides later lines
     # while leaving Match blocks untouched.
@@ -355,7 +359,11 @@ def _mac_banner(title: str, checks: Sequence[CheckResult], handled: set[str]) ->
     return lines
 
 
-def _macos_sections(failed: Sequence[CheckResult], patch: OSPatchStatus | None = None) -> list[str]:
+def _macos_sections(
+    failed: Sequence[CheckResult],
+    patch: OSPatchStatus | None = None,
+    limits: Limits = DEFAULT_LIMITS,
+) -> list[str]:
     by_id = {c.control_id: c for c in failed}
     handled: set[str] = set()
     lines: list[str] = []
@@ -412,7 +420,7 @@ def _macos_sections(failed: Sequence[CheckResult], patch: OSPatchStatus | None =
                 "run rm -f /etc/kcpassword",
             ]
 
-    ssh = _ssh_section(failed, system="darwin")
+    ssh = _ssh_section(failed, system="darwin", limits=limits)
     if ssh:
         handled.update(c.control_id for c in failed if c.control_id.startswith("ssh."))
         lines += ssh
@@ -440,22 +448,24 @@ def generate_script(
     unexpected_suid: Sequence[str] = (),
     system: str = "linux",
     patch: OSPatchStatus | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> str:
     """Render the remediation script for the failed checks (deterministic output).
 
     ``system`` is ``linux`` or ``darwin`` (bash) or ``windows`` (PowerShell).
-    ``patch`` (Windows and macOS) adds the missing OS updates to the manual list.
+    ``patch`` (Windows and macOS) adds the missing OS updates to the manual list, and
+    ``limits`` are the policy thresholds to set. Waived controls are left alone.
     """
     if system == "windows":
-        return generate_powershell_script(checks, patch)
+        return generate_powershell_script(checks, patch, limits)
     failed = [c for c in checks if c.status == FAIL]
     parts = [_HEADER.format(version=__version__).rstrip("\n")]
     if system == "darwin":
-        sections = _macos_sections(failed, patch)
+        sections = _macos_sections(failed, patch, limits)
     else:
         sections = (
             _sysctl_section(failed)
-            + _ssh_section(failed)
+            + _ssh_section(failed, limits=limits)
             + _apt_section(failed)
             + _dnf_section(failed)
             + _manual_section(failed, unexpected_suid)
@@ -473,10 +483,11 @@ def write_script(
     unexpected_suid: Sequence[str] = (),
     system: str = "linux",
     patch: OSPatchStatus | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> Path:
     """Write the script; PowerShell gets a UTF-8 BOM and CRLF for Windows PowerShell 5.1."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = generate_script(checks, unexpected_suid, system, patch)
+    content = generate_script(checks, unexpected_suid, system, patch, limits)
     if system == "windows":
         path.write_text(content, encoding="utf-8-sig", newline="\r\n")
     else:

@@ -26,7 +26,7 @@ from collections.abc import Sequence
 from deb_sec_audit import __version__
 from deb_sec_audit import windows as win
 from deb_sec_audit.cve_scanner import OSPatchStatus
-from deb_sec_audit.hardening import FAIL, CheckResult
+from deb_sec_audit.hardening import DEFAULT_LIMITS, FAIL, CheckResult, Limits
 from deb_sec_audit.patch_advice import OS_UPDATES_ID, os_update_advice, os_update_comments
 
 _HEADER = r"""#Requires -Version 5.1
@@ -332,7 +332,9 @@ def _registry_fixes(failed: dict[str, CheckResult], handled: set[str]) -> list[s
     return lines
 
 
-def _accounts(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
+def _accounts(
+    failed: dict[str, CheckResult], handled: set[str], limits: Limits = DEFAULT_LIMITS
+) -> list[str]:
     guest = failed.get(win.GUEST_ACCOUNT.control_id)
     length = failed.get(win.PASSWORD_LENGTH.control_id)
     lockout = failed.get(win.LOCKOUT_THRESHOLD.control_id)
@@ -354,14 +356,14 @@ def _accounts(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
             ],
         )
     if length is not None:
-        arg = f"/minpwlen:{win.MIN_PASSWORD_LENGTH}"
+        arg = f"/minpwlen:{limits.password_min_length}"
         lines += _step(f"net accounts {arg}", [f"Invoke-Native 'net.exe' @('accounts', '{arg}')"])
         lines.append(
             "Write-Log 'NOTE: existing passwords keep working until they are next changed'"
         )
     if lockout is not None:
         args = [
-            f"/lockoutthreshold:{win.MAX_LOCKOUT_THRESHOLD}",
+            f"/lockoutthreshold:{limits.lockout_threshold_max}",
             "/lockoutduration:15",
             "/lockoutwindow:15",
         ]
@@ -399,17 +401,22 @@ def _manual(
 
 
 def generate_powershell_script(
-    checks: Sequence[CheckResult], patch: OSPatchStatus | None = None
+    checks: Sequence[CheckResult],
+    patch: OSPatchStatus | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> str:
     """Render ``remediate.ps1`` for the failed Windows checks (deterministic output).
 
-    ``patch`` adds the missing Windows security updates to the manual list.
+    ``patch`` adds the missing Windows security updates to the manual list; ``limits``
+    are the policy thresholds (password length, lockout threshold) to set.
+    Waived controls are not failures, so they are never changed.
     """
     failed = {c.control_id: c for c in checks if c.status == FAIL}
     handled: set[str] = set()
     sections: list[str] = []
-    for build in (_firewall, _antivirus, _updates, _smb, _registry_fixes, _accounts):
+    for build in (_firewall, _antivirus, _updates, _smb, _registry_fixes):
         sections += build(failed, handled)
+    sections += _accounts(failed, handled, limits)
     sections += _manual(failed, handled, patch)
     if not sections:
         sections = ["", "# No remediable findings.", "Write-Log 'nothing to do'"]

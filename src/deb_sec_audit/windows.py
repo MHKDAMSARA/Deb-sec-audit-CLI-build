@@ -27,26 +27,30 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, datetime
 from typing import Any
 
 from deb_sec_audit._utils import CommandResult, CommandRunner, run_command
 from deb_sec_audit.hardening import (
+    DEFAULT_LIMITS,
     FAIL,
     PASS,
     CheckResult,
     ControlSpec,
     HardeningReport,
+    Limits,
     ListeningSocket,
 )
 
 #: Collection usually takes 5-10 s; the first PowerShell start on a cold machine is slower.
 COLLECT_TIMEOUT = 180.0
 POWERSHELL_EXECUTABLES: tuple[str, ...] = ("powershell", "pwsh")
-SIGNATURE_MAX_AGE_DAYS = 7
-PATCH_MAX_AGE_DAYS = 45
-MIN_PASSWORD_LENGTH = 14
-MAX_LOCKOUT_THRESHOLD = 5
+#: Default thresholds; a policy file changes them through :class:`Limits`.
+SIGNATURE_MAX_AGE_DAYS = DEFAULT_LIMITS.signature_max_age_days
+PATCH_MAX_AGE_DAYS = DEFAULT_LIMITS.patch_max_age_days
+MIN_PASSWORD_LENGTH = DEFAULT_LIMITS.password_min_length
+MAX_LOCKOUT_THRESHOLD = DEFAULT_LIMITS.lockout_threshold_max
 #: UDP endpoints in the dynamic range are client sockets that churn between scans.
 EPHEMERAL_PORT_START = 49152
 
@@ -471,7 +475,8 @@ def av_definitions_current(state: int) -> bool:
     return state & 0xFF == 0
 
 
-def check_antivirus(facts: dict[str, Any]) -> list[CheckResult]:
+def check_antivirus(facts: dict[str, Any], limits: Limits = DEFAULT_LIMITS) -> list[CheckResult]:
+    signatures = replace(AV_SIGNATURES, expected=f"<= {limits.signature_max_age_days} days old")
     defender = _fact(facts, "defender")
     products = [
         (str(p.get("name") or "unknown antivirus"), _int(p.get("state")))
@@ -524,7 +529,7 @@ def check_antivirus(facts: dict[str, Any]) -> list[CheckResult]:
         name, state = third_party[0]
         current = av_definitions_current(state)
         results.append(
-            AV_SIGNATURES.result(
+            signatures.result(
                 PASS if current else FAIL,
                 f"{name}: {'up to date' if current else 'out of date'}",
                 f"{center}: productState 0x{state:06x}",
@@ -535,14 +540,14 @@ def check_antivirus(facts: dict[str, Any]) -> list[CheckResult]:
         version = defender.get("signature_version") or "?"
         actual = "never updated" if age >= 65535 else f"{age} day(s) old (version {version})"
         results.append(
-            AV_SIGNATURES.result(
-                PASS if age <= SIGNATURE_MAX_AGE_DAYS else FAIL,
+            signatures.result(
+                PASS if age <= limits.signature_max_age_days else FAIL,
                 actual,
                 "Get-MpComputerStatus: AntivirusSignatureAge",
             )
         )
     else:
-        results.append(AV_SIGNATURES.skip("signature age unavailable"))
+        results.append(signatures.skip("signature age unavailable"))
 
     if third_party and not defender_active:
         results.append(
@@ -695,12 +700,15 @@ _AU_OPTIONS = {
 }
 
 
-def check_updates(facts: dict[str, Any], today: date) -> list[CheckResult]:
+def check_updates(
+    facts: dict[str, Any], today: date, limits: Limits = DEFAULT_LIMITS
+) -> list[CheckResult]:
+    recent_spec = replace(UPDATES_RECENT, expected=f"<= {limits.patch_max_age_days} days ago")
     info = _fact(facts, "updates")
     if info is None:
         return [
             UPDATES_AUTO.skip("update settings unavailable"),
-            UPDATES_RECENT.skip("unavailable"),
+            recent_spec.skip("unavailable"),
         ]
 
     reasons: list[str] = []
@@ -746,13 +754,13 @@ def check_updates(facts: dict[str, Any], today: date) -> list[CheckResult]:
         f"OS build {build}{f'.{ubr}' if ubr is not None else ''}"
     )
     if latest is None:
-        recent = UPDATES_RECENT.skip("no installed update reports an install date (Get-HotFix)")
+        recent = recent_spec.skip("no installed update reports an install date (Get-HotFix)")
     else:
         age = max(0, (today - latest).days)
         kb = str(info.get("latest_hotfix_id") or "update")
         actual = f"{kb} installed {latest.isoformat()} ({age} days ago)"
-        recent = UPDATES_RECENT.result(
-            PASS if age <= PATCH_MAX_AGE_DAYS else FAIL, actual, evidence
+        recent = recent_spec.result(
+            PASS if age <= limits.patch_max_age_days else FAIL, actual, evidence
         )
     return [auto, recent]
 
@@ -1054,7 +1062,19 @@ def parse_net_accounts(text: str) -> dict[str, int | None]:
     return parsed
 
 
-def check_accounts(facts: dict[str, Any]) -> list[CheckResult]:
+def check_accounts(facts: dict[str, Any], limits: Limits = DEFAULT_LIMITS) -> list[CheckResult]:
+    length_spec = replace(
+        PASSWORD_LENGTH,
+        expected=f">= {limits.password_min_length}",
+        remediation=f"net accounts /minpwlen:{limits.password_min_length}",
+    )
+    lockout_max = limits.lockout_threshold_max
+    lockout_spec = replace(
+        LOCKOUT_THRESHOLD,
+        expected=f"1-{lockout_max} invalid attempts",
+        remediation=f"net accounts /lockoutthreshold:{lockout_max} /lockoutduration:15 "
+        "/lockoutwindow:15",
+    )
     os_info = _fact(facts, "os") or {}
     results: list[CheckResult] = []
     if _int(os_info.get("product_type")) == 2:
@@ -1078,28 +1098,28 @@ def check_accounts(facts: dict[str, Any]) -> list[CheckResult]:
     policy = parse_net_accounts(raw) if isinstance(raw, str) else {}
     min_length = policy.get("min_length")
     if min_length is None:
-        results.append(PASSWORD_LENGTH.skip("net accounts unavailable"))
+        results.append(length_spec.skip("net accounts unavailable"))
     else:
         results.append(
-            PASSWORD_LENGTH.result(
-                PASS if min_length >= MIN_PASSWORD_LENGTH else FAIL,
+            length_spec.result(
+                PASS if min_length >= limits.password_min_length else FAIL,
                 f"{min_length} characters",
                 "net accounts (local account policy)",
             )
         )
     threshold = policy.get("lockout_threshold")
     if threshold is None:
-        results.append(LOCKOUT_THRESHOLD.skip("net accounts unavailable"))
+        results.append(lockout_spec.skip("net accounts unavailable"))
     elif threshold == 0:
         results.append(
-            LOCKOUT_THRESHOLD.result(
+            lockout_spec.result(
                 FAIL, "never (no lockout)", "net accounts (local account policy)", severity="MEDIUM"
             )
         )
     else:
         results.append(
-            LOCKOUT_THRESHOLD.result(
-                PASS if threshold <= MAX_LOCKOUT_THRESHOLD else FAIL,
+            lockout_spec.result(
+                PASS if threshold <= lockout_max else FAIL,
                 f"{threshold} invalid attempts",
                 "net accounts (local account policy)",
             )
@@ -1136,19 +1156,21 @@ def parse_sockets(raw: Any) -> list[ListeningSocket]:
 _QUIET_ERRORS = frozenset({"bitlocker", "av_products"})
 
 
-def evaluate_windows(facts: dict[str, Any], *, today: date) -> HardeningReport:
+def evaluate_windows(
+    facts: dict[str, Any], *, today: date, limits: Limits = DEFAULT_LIMITS
+) -> HardeningReport:
     """Evaluate every Windows control from collected facts (pure and deterministic)."""
     report = HardeningReport()
     report.checks.extend(check_firewall(facts))
-    report.checks.extend(check_antivirus(facts))
+    report.checks.extend(check_antivirus(facts, limits))
     report.checks.append(check_bitlocker(facts))
     report.checks.append(check_secure_boot(facts))
     report.checks.append(check_memory_integrity(facts))
-    report.checks.extend(check_updates(facts, today))
+    report.checks.extend(check_updates(facts, today, limits))
     report.checks.extend(check_smb(facts))
     report.checks.append(check_rdp(facts))
     report.checks.extend(check_security_settings(facts))
-    report.checks.extend(check_accounts(facts))
+    report.checks.extend(check_accounts(facts, limits))
     report.os_name, report.os_version = os_description(_fact(facts, "os"))
     report.os_facts = windows_os_facts(facts)
 
@@ -1173,13 +1195,16 @@ def evaluate_windows(facts: dict[str, Any], *, today: date) -> HardeningReport:
 
 
 def run_windows_audit(
-    *, runner: CommandRunner | None = None, today: date | None = None
+    *,
+    runner: CommandRunner | None = None,
+    today: date | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> HardeningReport:
     """Collect facts with PowerShell and evaluate them; never raises."""
     facts, source = collect_facts(runner)
     if facts is None:
-        report = evaluate_windows({}, today=today or date.today())
+        report = evaluate_windows({}, today=today or date.today(), limits=limits)
         report.notes.insert(0, f"Windows facts not collected ({source}): controls skipped")
         report.notes = [n for n in report.notes if not n.startswith("listening sockets")]
         return report
-    return evaluate_windows(facts, today=today or date.today())
+    return evaluate_windows(facts, today=today or date.today(), limits=limits)

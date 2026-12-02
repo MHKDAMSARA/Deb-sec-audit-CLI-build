@@ -18,16 +18,19 @@ import platform
 import plistlib
 import re
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from deb_sec_audit._utils import CommandResult, CommandRunner, run_command
 from deb_sec_audit.hardening import (
+    DEFAULT_LIMITS,
     FAIL,
     PASS,
     CheckResult,
     ControlSpec,
     HardeningReport,
+    Limits,
     ListeningSocket,
     check_sshd,
 )
@@ -51,7 +54,7 @@ LAUNCHD_DISABLED_DB = "/private/var/db/com.apple.xpc.launchd/disabled.plist"
 SSHD_CONFIG = "etc/ssh/sshd_config"
 #: UDP sockets in the dynamic range are client sockets that churn between scans.
 EPHEMERAL_PORT_START = 49152
-MAX_SCREEN_LOCK_DELAY = 5
+MAX_SCREEN_LOCK_DELAY = DEFAULT_LIMITS.screen_lock_max_delay
 
 
 def _plist_path(domain: str, managed: bool = False) -> str:
@@ -513,18 +516,21 @@ def parse_screen_lock(text: str) -> int | None:
     return None
 
 
-def check_screen_lock(runner: CommandRunner) -> CheckResult:
+def check_screen_lock(runner: CommandRunner, limits: Limits = DEFAULT_LIMITS) -> CheckResult:
+    spec = replace(
+        SCREEN_LOCK, expected=f"immediately or within {limits.screen_lock_max_delay} seconds"
+    )
     text = _output(runner([SYSADMINCTL, "-screenLock", "status"]))
     if text is None:
-        return SCREEN_LOCK.skip("sysadminctl not available")
+        return spec.skip("sysadminctl not available")
     delay = parse_screen_lock(text)
     evidence = "sysadminctl -screenLock status"
     if delay is None:
-        return SCREEN_LOCK.skip("screen lock state not reported (no console user?)")
+        return spec.skip("screen lock state not reported (no console user?)")
     if delay < 0:
-        return SCREEN_LOCK.result(FAIL, "off", evidence)
+        return spec.result(FAIL, "off", evidence)
     actual = "immediately" if delay == 0 else f"after {delay} seconds"
-    return SCREEN_LOCK.result(PASS if delay <= MAX_SCREEN_LOCK_DELAY else FAIL, actual, evidence)
+    return spec.result(PASS if delay <= limits.screen_lock_max_delay else FAIL, actual, evidence)
 
 
 # --------------------------------------------------------------------------------------
@@ -655,6 +661,7 @@ def run_macos_audit(
     root: Path = Path("/"),
     use_sshd_t: bool = True,
     is_root: bool | None = None,
+    limits: Limits = DEFAULT_LIMITS,
 ) -> HardeningReport:
     """Run every macOS control; never raises on missing tools or files."""
     report = HardeningReport()
@@ -682,11 +689,11 @@ def run_macos_audit(
     sharing, remote_login = check_sharing(runner, sockets)
     report.checks.extend(sharing)
     report.checks.extend(check_login_window(root))
-    report.checks.append(check_screen_lock(runner))
+    report.checks.append(check_screen_lock(runner, limits))
 
     if remote_login:
         sshd_config = root / SSHD_CONFIG
-        ssh_checks = check_sshd(sshd_config, runner=runner if use_sshd_t else None)
+        ssh_checks = check_sshd(sshd_config, runner=runner if use_sshd_t else None, limits=limits)
         report.checks.extend(ssh_checks)
         if (
             use_sshd_t

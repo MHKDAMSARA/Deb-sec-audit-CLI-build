@@ -30,7 +30,7 @@ from urllib.parse import quote
 from deb_sec_audit import __version__
 from deb_sec_audit.correlator import FORMULA, CorrelationResult
 from deb_sec_audit.cve_scanner import BAND_MIDPOINT, CVEScanResult, Vulnerability
-from deb_sec_audit.hardening import FAIL, CheckResult, HardeningReport
+from deb_sec_audit.hardening import FAIL, WAIVED, CheckResult, HardeningReport
 
 SARIF_VERSION = "2.1.0"
 SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
@@ -191,7 +191,7 @@ def _control_results(
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for check in report.checks:
-        if check.status != FAIL:
+        if check.status not in (FAIL, WAIVED):
             continue
         rules.setdefault(check.control_id, _control_rule(check))
         severity = check.severity if check.severity in LEVEL_FOR_SEVERITY else "MEDIUM"
@@ -215,16 +215,19 @@ def _control_results(
                 message += f" Evidence: {check.evidence}."
             targets = [(uri, check.line, message)]
         for uri, line, message in targets:
-            results.append(
-                {
-                    "ruleId": check.control_id,
-                    "level": LEVEL_FOR_SEVERITY[severity],
-                    "message": {"text": message},
-                    "locations": [_location(uri, line)],
-                    "partialFingerprints": {FINGERPRINT_KEY: _fingerprint(check.control_id, uri)},
-                    "properties": properties,
-                }
-            )
+            result: dict[str, Any] = {
+                "ruleId": check.control_id,
+                "level": LEVEL_FOR_SEVERITY[severity],
+                "message": {"text": message},
+                "locations": [_location(uri, line)],
+                "partialFingerprints": {FINGERPRINT_KEY: _fingerprint(check.control_id, uri)},
+                "properties": properties,
+            }
+            if check.status == WAIVED:  # an accepted risk with an expiry date (policy file)
+                result["suppressions"] = [
+                    {"kind": "external", "status": "accepted", "justification": check.evidence}
+                ]
+            results.append(result)
     results.sort(
         key=lambda r: (
             r["ruleId"],
