@@ -42,6 +42,9 @@ dependencies = [
 Homepage = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build"
 Repository = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git"
 Issues = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/issues"
+Changelog = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/blob/main/CHANGELOG.md"
+"Real-world testing" = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/blob/main/docs/REAL_WORLD_TESTING.md"
+Security = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/security/policy"
 
 [project.optional-dependencies]
 dev = [

@@ -235,8 +235,16 @@ deb-sec-audit --version
 Or install it as an isolated tool:
 
 ```bash
-pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git
+pipx install deb-sec-audit       # from PyPI, once the first release is published
+pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git   # latest main
 ```
+
+Each [GitHub Release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases)
+carries the wheel, the source package and `SHA256SUMS`, built by CI from the tagged
+commit. Check a download with `sha256sum -c SHA256SUMS`. On releases made while the
+repository is public, `gh attestation verify <wheel> --repo
+MHKDAMSARA/Deb-sec-audit-CLI-build` also proves which workflow built it. See
+[docs/RELEASING.md](docs/RELEASING.md).
 
 The runtime dependencies are `typer`, `rich` and `httpx`, plus the standard library.
 There are no AI or LLM libraries.
@@ -871,6 +879,14 @@ CI also:
     undocumented (though stable for years).
   - macOS sharing services are detected through launchd overrides and their listening
     ports.
+
+## Security, contributing and releases
+
+- Found a vulnerability in the tool itself? Please report it privately: see
+  [SECURITY.md](SECURITY.md).
+- Contributions and real-world results are welcome: see
+  [CONTRIBUTING.md](CONTRIBUTING.md).
+- How releases are built, signed and published: [docs/RELEASING.md](docs/RELEASING.md).
 
 ## License
 

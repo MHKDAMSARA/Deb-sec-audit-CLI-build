@@ -12,7 +12,24 @@ All notable changes to this project are documented here. The format follows
   live vendor data, covering a Windows 11 laptop, Windows Server 2025, macOS 26 (Apple
   silicon), macOS 15 (Intel), Ubuntu 26.04 on WSL, 8 distribution containers and the
   vulnerable lab. It also lists what has not been tested on real hardware yet. The
-  README gains a summary table.
+  README gains a summary table and a results poster
+  (`docs/real-world-results.svg`, plus a PNG for the social preview).
+- **Release automation** (`.github/workflows/release.yml`). Pushing a `vX.Y.Z` tag:
+  - checks the tag matches the package version and that `CHANGELOG.md` has notes for
+    it;
+  - builds the sdist and wheel, passes `twine check --strict`, and smoke-tests the
+    wheel in a clean virtualenv;
+  - writes `SHA256SUMS` and, on public repositories, a signed build-provenance
+    attestation;
+  - creates the GitHub Release;
+  - publishes to PyPI through Trusted Publishing once enabled
+    (`PUBLISH_TO_PYPI`).
+
+  A new CI job builds the packages the same way on every push.
+- **Project files:** `SECURITY.md` (private reporting, scope, security design),
+  `CONTRIBUTING.md`, issue forms that ask for redacted output, a pull request
+  checklist, `docs/RELEASING.md`, and changelog, security and real-world-testing links
+  in the package metadata.
 
 ### Fixed
 

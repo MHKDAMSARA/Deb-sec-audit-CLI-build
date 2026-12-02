@@ -185,6 +185,27 @@ jobs:
           if (-not $report.host.platform.supported) { exit 1 }
           if ($report.hardening.checks.Count -lt 16) { exit 1 }
 
+  package:
+    name: Package (build, twine check, wheel smoke test)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build exactly as a release would, then install and run the wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python .github/scripts/pypi_readme.py "$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          python -m build
+          python -m twine check --strict dist/*
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          /tmp/smoke/bin/deb-sec-audit --version
+          /tmp/smoke/bin/deb-sec-audit scan --skip-cve --json > /dev/null
+
   distros:
     name: Real distro (${{ matrix.distro }})
     runs-on: ubuntu-24.04

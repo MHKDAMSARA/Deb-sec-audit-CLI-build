@@ -1,0 +1,56 @@
+name: Bug report
+description: A check gives a wrong result, the tool crashes, or output is wrong.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Security problems in the tool itself:** please follow
+        SECURITY.md instead of opening a public issue.
+
+        Before pasting any output, remove hostnames, IP addresses, usernames and other
+        details of your own systems.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `deb-sec-audit --version`
+      placeholder: deb-sec-audit 0.5.1
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and version
+      placeholder: "Windows 11 24H2 / macOS 26.2 / Ubuntu 24.04 / Rocky Linux 9.5 ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: privileges
+    attributes:
+      label: Run as
+      options:
+        - normal user
+        - root / sudo / elevated (Administrator)
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      placeholder: deb-sec-audit scan --json
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: For a wrong check result, name the control id (for example `win.rdp.nla`) and what the machine really has.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Relevant output (redacted)
+      description: The summary panel, the control's row, or the matching part of `--json`.
+      render: text

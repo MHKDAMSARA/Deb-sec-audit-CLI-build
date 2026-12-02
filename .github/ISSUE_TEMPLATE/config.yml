@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability in deb-sec-audit
+    url: https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/security/policy
+    about: Please report security problems privately, not as public issues.
+  - name: Real-world test results
+    url: https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/blob/main/docs/REAL_WORLD_TESTING.md
+    about: What has been tested on real machines so far, and what has not.

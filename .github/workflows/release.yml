@@ -1,0 +1,119 @@
+name: Release
+
+# Push a tag such as v0.5.1 to release; see docs/RELEASING.md.
+# "Run workflow" (workflow_dispatch) only builds and checks the packages: a dry run.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and check the packages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write      # provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: The tag must match the package version and have CHANGELOG notes
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the package version $version"
+            exit 1
+          fi
+          python .github/scripts/release_notes.py "$version" > /dev/null
+
+      - name: Make README links absolute for PyPI (pinned to this release)
+        run: python .github/scripts/pypi_readme.py "$GITHUB_REPOSITORY" "${{ github.ref_type == 'tag' && github.ref_name || github.sha }}"
+
+      - name: Build the sdist and wheel, then check them
+        run: |
+          python -m pip install --upgrade pip build twine
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          python -m build
+          python -m twine check --strict dist/*
+
+      - name: Install the wheel in a clean virtualenv and smoke-test it
+        run: |
+          python -m venv /tmp/smoke
+          /tmp/smoke/bin/pip install dist/*.whl
+          /tmp/smoke/bin/deb-sec-audit --version
+          /tmp/smoke/bin/deb-sec-audit scan --skip-cve --json > /tmp/smoke.json
+          /tmp/smoke/bin/python -c "import json; r = json.load(open('/tmp/smoke.json')); assert r['hardening']['checks']; print('smoke test OK:', r['version'])"
+
+      - name: SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Provenance attestation (public repositories)
+        if: github.ref_type == 'tag' && github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: "dist/*.whl, dist/*.tar.gz"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub Release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Create the release with notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          python3 .github/scripts/release_notes.py "$version" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "deb-sec-audit $version" --notes-file notes.md --verify-tag
+
+  pypi:
+    name: Publish to PyPI
+    needs: [build, github-release]
+    # Off until Trusted Publishing is set up on pypi.org and the repository variable
+    # PUBLISH_TO_PYPI is "true" (docs/RELEASING.md). PyPI releases are permanent.
+    if: github.ref_type == 'tag' && vars.PUBLISH_TO_PYPI == 'true'
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/deb-sec-audit/
+    permissions:
+      id-token: write      # Trusted Publishing: no API token is stored anywhere
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+
+      - name: Keep only the packages (PyPI rejects other files)
+        run: rm -f dist/SHA256SUMS
+
+      - uses: pypa/gh-action-pypi-publish@release/v1
