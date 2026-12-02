@@ -2,9 +2,10 @@
 
 Runs on Linux, Windows and macOS (cmd, PowerShell, Windows Terminal and POSIX
 terminals). ``scan`` runs the native checks for the host it is on: Linux hardening
-plus distro-aware CVE scanning, the Windows controls (collected with PowerShell)
-or the macOS controls. ``diff``, SARIF, baselines and remediation scripts work the
-same everywhere.
+plus distro-aware package CVE scanning (OSV), or the Windows controls (collected with
+PowerShell) plus the Windows CVE scan (Microsoft Security Update Guide), or the macOS
+controls plus the macOS CVE scan (SOFA). ``diff``, SARIF, baselines and remediation
+scripts work the same everywhere.
 """
 
 from __future__ import annotations
@@ -52,10 +53,12 @@ from deb_sec_audit.hardening import (
     run_hardening_audit,
 )
 from deb_sec_audit.macos import run_macos_audit
+from deb_sec_audit.macos_cve import mac_host, scan_macos
 from deb_sec_audit.platforms import Platform, current_system, detect_platform
 from deb_sec_audit.remediate import write_script
 from deb_sec_audit.sarif import build_sarif, write_sarif
 from deb_sec_audit.windows import run_windows_audit
+from deb_sec_audit.windows_cve import scan_windows, windows_host
 
 EXIT_OK = 0
 EXIT_DRIFT = 1
@@ -90,8 +93,8 @@ AUDIT_STATUS = {
     "accounts, sockets...",
 }
 SYSTEM_LABEL = {"linux": "Linux", "windows": "Windows", "darwin": "macOS"}
-#: Control-id prefix of the OS update checks that stand in for CVE scanning.
-UPDATE_CONTROLS = {"windows": "win.updates.*", "darwin": "mac.updates.*"}
+#: Risk-table column naming what each CVE source reports against.
+FINDING_LABEL = {"osv": "Package", "msrc": "Component", "apple": "Fixed by update"}
 RISK_STYLE = {
     "CRITICAL": "bold white on red",
     "HIGH": "bold red",
@@ -176,10 +179,13 @@ def main(
 def scan(
     ctx: typer.Context,
     offline: Annotated[
-        bool, typer.Option("--offline", help="Use only the local OSV cache (no network).")
+        bool,
+        typer.Option(
+            "--offline", help="Use only the local advisory cache (OSV, MSRC, SOFA; no network)."
+        ),
     ] = False,
     skip_cve: Annotated[
-        bool, typer.Option("--skip-cve", help="Skip package CVE scanning entirely.")
+        bool, typer.Option("--skip-cve", help="Skip CVE scanning (packages or OS) entirely.")
     ] = False,
     save_baseline: Annotated[
         Path | None,
@@ -285,12 +291,12 @@ def scan(
 
     if skip_cve:
         notes.append("CVE scan skipped (--skip-cve)")
-    elif host.system in UPDATE_CONTROLS:
-        notes.append(
-            f"Package CVE scanning covers Linux distributions (OSV has no "
-            f"{SYSTEM_LABEL[host.system]} OS advisories); the patch level is checked by "
-            f"{UPDATE_CONTROLS[host.system]}"
+    elif host.system in ("windows", "darwin"):
+        cve = _scan_os_cves(
+            host, hardening, offline=offline, cache_db=cache_db, console=status_console, notes=notes
         )
+        if cve is not None:
+            ecosystem = cve.ecosystem
     elif not host.ecosystems:
         name = host.pretty_name or host.distro_id or "this distribution"
         notes.append(f"OSV publishes no vulnerability data for {name}: CVE scan skipped")
@@ -319,6 +325,7 @@ def scan(
         hardening.sockets,
         hardening.services if hardening.systemd_available else None,
         kernel_pass_ratio=hardening.category_pass_ratio("kernel"),
+        platform=host.system,
     )
 
     if save_baseline:
@@ -333,7 +340,13 @@ def scan(
         save_snapshot(snapshot, save_baseline)
         notes.append(f"Baseline saved to {save_baseline}")
     if remediate_out:
-        write_script(hardening.checks, remediate_out, hardening.unexpected_suid, system=host.system)
+        write_script(
+            hardening.checks,
+            remediate_out,
+            hardening.unexpected_suid,
+            system=host.system,
+            patch=cve.os_patch if cve else None,
+        )
         if host.system == "windows":
             hint = "" if remediate_out.suffix.lower() == ".ps1" else "; save it as .ps1 to run it"
             notes.append(
@@ -349,7 +362,7 @@ def scan(
             correlation,
             hostname=hostname,
             ecosystem=ecosystem,
-            notes=[*hardening.notes, *(cve.errors if cve else []), *notes],
+            notes=[*hardening.notes, *_cve_messages(cve), *notes],
             package_manager=host.package_manager,
             distro=host.distro_id or host.family or None,
         )
@@ -379,6 +392,44 @@ def scan(
 
     if fail_on_critical and correlation.has_critical:
         raise typer.Exit(EXIT_CRITICAL)
+
+
+def _cve_messages(cve: CVEScanResult | None) -> list[str]:
+    return [*cve.errors, *cve.notes] if cve else []
+
+
+def _scan_os_cves(
+    host: Platform,
+    hardening: HardeningReport,
+    *,
+    offline: bool,
+    cache_db: Path | None,
+    console: Console,
+    notes: list[str],
+) -> CVEScanResult | None:
+    """Windows (Microsoft Security Update Guide) or macOS (SOFA) OS CVE scan."""
+    verb = "Reading cached" if offline else "Querying"
+    if host.system == "windows":
+        win_target = windows_host(hardening.os_facts)
+        if win_target is None:
+            notes.append("Windows CVE scan skipped: the Windows build could not be read")
+            return None
+        label = f"{verb} Microsoft Security Update Guide for {win_target.product}..."
+    else:
+        mac_target = mac_host(hardening.os_facts)
+        if mac_target is None:
+            notes.append("macOS CVE scan skipped: sw_vers reported no macOS version")
+            return None
+        label = f"{verb} macOS security releases (SOFA) for macOS {mac_target.label}..."
+    with console.status(label):
+        try:
+            with LocalOSVCache(cache_db) as cache:
+                if host.system == "windows":
+                    return scan_windows(win_target, cache, offline=offline)
+                return scan_macos(mac_target, cache, offline=offline)
+        except Exception as exc:  # degrade gracefully: never abort the audit
+            notes.append(f"CVE scan failed: {exc}")
+            return None
 
 
 def _unsupported_platform(
@@ -446,7 +497,9 @@ def _render_scan(
             f"[bold]OS:[/] {escape(host.pretty_name or SYSTEM_LABEL[host.system])}\n"
             f"[bold]CIS-style hardening score:[/] [{score_style}]{score_txt}[/]  {counts}"
         )
-    if cve is not None:
+    if cve is not None and cve.os_patch is not None:
+        summary += "\n" + _os_patch_summary(cve)
+    elif cve is not None:
         sev = cve.severity_counts()
         resolved = cve.resolution_counts
         summary += (
@@ -523,8 +576,19 @@ def _render_scan(
         out.print(svc)
 
     if correlation.risks:
+        source = cve.source if cve is not None else "osv"
+        os_scan = source != "osv"  # one OS build: the version column would repeat it
         risks = Table(title="Correlated host risk (top 25)")
-        for col in ("Risk", "R_eff", "Base", "Package", "Exposure", "Sandbox", "CVEs", "Context"):
+        for col in (
+            "Risk",
+            "R_eff",
+            "Base",
+            FINDING_LABEL.get(source, "Package"),
+            "Exposure",
+            "Sandbox",
+            "CVEs",
+            "Context",
+        ):
             risks.add_column(col, overflow="fold")
         for r in correlation.risks[:25]:
             cves = ", ".join(r.cves[:3]) + (f" +{len(r.cves) - 3}" if len(r.cves) > 3 else "")
@@ -532,7 +596,7 @@ def _render_scan(
                 f"[{RISK_STYLE[r.effective_risk]}]{r.effective_risk}[/]",
                 f"[bold]{r.effective_score:.1f}[/]",
                 f"{r.base_score:.1f}",
-                escape(f"{r.package} {r.version}"),
+                escape(r.package if os_scan else f"{r.package} {r.version}"),
                 r.exposure,
                 r.sandbox_level,
                 cves or "-",
@@ -546,8 +610,45 @@ def _render_scan(
             + f"   max R_eff: {correlation.max_score:.1f}"
         )
 
-    for note in [*hardening.notes, *(cve.errors if cve else []), *notes]:
+    for note in [*hardening.notes, *_cve_messages(cve), *notes]:
         out.print(f"[dim]- {escape(note)}[/]")
+
+
+def _os_patch_summary(cve: CVEScanResult) -> str:
+    """Panel lines for a Windows/macOS scan: patch level, missing updates, OS CVEs."""
+    patch = cve.os_patch
+    assert patch is not None
+    latest = patch.latest or "unknown"
+    if patch.latest_update:
+        latest += f" ({patch.latest_update}" + (
+            f", {patch.latest_release})" if patch.latest_release else ")"
+        )
+    if cve.errors and not cve.findings:
+        state = "[yellow]not determined[/]"
+    elif patch.up_to_date:
+        state = "[green]up to date[/]"
+    else:
+        state = f"[bold red]{len(patch.missing_updates)} update(s) missing[/]"
+    if patch.supported is False:
+        state += "  [bold red]no longer supported[/]"
+    lines = [
+        f"[bold]{escape(patch.vendor)} patch level:[/] {escape(patch.installed)}  "
+        f"[bold]latest:[/] {escape(latest)}  {state}"
+    ]
+    if patch.missing_updates:
+        shown = ", ".join(patch.missing_updates[:3])
+        more = f" +{len(patch.missing_updates) - 3} more" if len(patch.missing_updates) > 3 else ""
+        lines.append(f"[bold]Missing updates:[/] {escape(shown + more)}")
+    sev = cve.severity_counts()
+    exploited = cve.exploited_cves
+    lines.append(
+        f"[bold]OS CVEs not yet fixed:[/] {cve.unique_cves} "
+        f"(C:{sev['CRITICAL']} H:{sev['HIGH']} M:{sev['MEDIUM']} L:{sev['LOW']} "
+        f"?:{sev['UNKNOWN']})  [bold]Exploited in the wild:[/] "
+        + (f"[bold red]{len(exploited)}[/]" if exploited else "0")
+        + f"  [bold]Cache:[/] {cve.cache_hits} hit / {cve.cache_misses} miss"
+    )
+    return "\n".join(lines)
 
 
 # --------------------------------------------------------------------------------------
@@ -632,7 +733,7 @@ def cache_stats(
     cache_db: CacheOption = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit stats as JSON.")] = False,
 ) -> None:
-    """Show local OSV cache statistics."""
+    """Show local advisory cache statistics (OSV packages and Windows/macOS feeds)."""
     if not as_json:
         _show_banner(ctx)
     path = cache_db or default_cache_path()
@@ -647,12 +748,14 @@ def cache_stats(
     if as_json:
         sys.stdout.write(json.dumps(stats, indent=2, sort_keys=True) + "\n")
         return
-    table = Table(title="OSV cache", show_header=False)
+    table = Table(title="Advisory cache", show_header=False)
     table.add_column("Key", style="bold")
     table.add_column("Value")
     for key, value in stats.items():
         if key == "ecosystems":
             value = ", ".join(f"{e['ecosystem']} ({e['packages']})" for e in value) or "-"
+        elif key == "feeds":
+            value = ", ".join(f"{f['feed']} ({f['entries']})" for f in value) or "-"
         table.add_row(key, escape(str(value)))
     out.print(table)
 

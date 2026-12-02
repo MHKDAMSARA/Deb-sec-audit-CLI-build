@@ -9,8 +9,8 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 **Deterministic security auditing for Linux, Windows and macOS: CIS-style hardening
-checks, distro-aware CVE scanning, host risk correlation and configuration drift
-detection, all in one small CLI.**
+checks, CVE scanning (Linux packages and the Windows and macOS operating systems), host
+risk correlation and configuration drift detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
@@ -35,6 +35,8 @@ Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
   - UAC, LSA protection and WDigest
   - Guest and Administrator accounts, password and lockout policy
   - listening sockets
+  - the **Windows CVEs this build has not fixed yet**, from the Microsoft Security Update
+    Guide, with the KB that fixes each one
 - **macOS 12+:**
   - FileVault, Gatekeeper and SIP
   - Application Firewall and stealth mode
@@ -43,11 +45,15 @@ Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
     too when Remote Login is on)
   - guest user, automatic login and screen lock
   - listening sockets
+  - the **macOS CVEs fixed in releases newer than this Mac's version**, from the SOFA
+    feed, scored with the CVSS in each CVE record
 
-On Linux each vulnerable package is scored by how reachable and confined it really is:
-`R_eff = min(10, S_base × W_net × W_sand × W_kern)`. On every OS, results go to the
-terminal, JSON, drift baselines, a dry-run remediation script (bash, or PowerShell on
-Windows) or **SARIF v2.1.0** for GitHub Code Scanning.
+Every vulnerable Linux package, Windows component or missing macOS update is scored by
+how reachable and confined it really is:
+`R_eff = min(10, S_base × W_net × W_sand × W_kern)`. CVEs known to be exploited in the
+wild (CISA KEV or the vendor's own flag) are always CRITICAL. On every OS, results go to
+the terminal, JSON, drift baselines, a dry-run remediation script (bash, or PowerShell
+on Windows) or **SARIF v2.1.0** for GitHub Code Scanning.
 
 There is no AI and no heuristics: the same input always produces the same output.
 
@@ -97,9 +103,13 @@ How the facts are collected:
   services (for example `svchost (RpcEptMapper,RpcSs)`). UDP endpoints in the dynamic
   port range are left out so drift diffs stay quiet.
 
-OSV publishes no Windows advisories, so the package CVE scan does not apply. Patch level
-is audited by `win.updates.recent` (latest installed update within 45 days) and
-`win.updates.auto` (updates not disabled or paused).
+The **Windows CVE scan** compares the installed build (`10.0.<build>.<UBR>`) with the
+Microsoft Security Update Guide for the exact product, for example
+`Windows 11 Version 24H2 for x64-based Systems` or `Windows Server 2025 (Server Core
+installation)`. It lists every CVE that a newer update fixes, with Microsoft's severity,
+the CVSS score and the KB to install. See [OS CVE scanning](#os-cve-scanning-windows-and-macos).
+`win.updates.recent` (latest installed update within 45 days) and `win.updates.auto`
+(updates not disabled or paused) still audit the update settings.
 
 ### macOS
 
@@ -113,13 +123,17 @@ macOS 12 Monterey or later, on Intel or Apple silicon.
   exactly as on Linux.
 - No root is needed. Under `sudo`, socket owners of every user and `sshd -T` become
   available.
+- The **macOS CVE scan** lists the CVEs fixed in every release of the installed major
+  version that is newer than this Mac (26.7.3 for a Mac on 26.7.2), and flags a major
+  version Apple no longer patches. See
+  [OS CVE scanning](#os-cve-scanning-windows-and-macos).
 
 ### Everywhere
 
 `diff`, `cache-stats`, `clear-cache`, `--help` and `--version` work on every OS, and
-snapshots from any OS can be diffed anywhere. The OSV cache lives in the per-OS user
-cache directory: `~/.cache` on Linux, `~/Library/Caches` on macOS and `%LOCALAPPDATA%`
-on Windows. On another OS, such as FreeBSD, `scan` prints a notice and exits 0, and
+snapshots from any OS can be diffed anywhere. The advisory cache lives in the per-OS
+user cache directory: `~/.cache` on Linux, `~/Library/Caches` on macOS and
+`%LOCALAPPDATA%` on Windows. On another OS, such as FreeBSD, `scan` prints a notice and exits 0, and
 `--json` reports `"supported": false`.
 
 ## Why this exists
@@ -128,6 +142,7 @@ on Windows. On another OS, such as FreeBSD, `scan` prints a notice and exits 0, 
 |-----|-----------------------|---------------------------|
 | **Severity without context** | A HIGH CVE in a loopback-only, sandboxed daemon gets the same rating as one bound to `0.0.0.0` with no confinement. | It correlates CVEs with sockets, `systemd` sandboxing and kernel posture to produce a policy **tier** and a numeric **R_eff** score, with the full arithmetic in every finding. |
 | **Upstream vs distro versions** | Generic scanners compare upstream versions and flag backported fixes as vulnerable. | It queries OSV with the exact ecosystem and the **source** package and version, including RPM epochs. Every binary built from that source gets the advisories, de-duplicated per package. |
+| **"Is this PC patched?"** | Windows and macOS audits stop at "updates are turned on". | It checks the installed build against Microsoft's and Apple's own security data and lists each CVE still open, the update that fixes it, and whether it is exploited in the wild. |
 | **Config precedence surprises** | Tools grep `sshd_config` and miss the cloud-init drop-in that re-enables password logins. | It follows OpenSSH **first-match-wins** across `Include`d files (or uses `sshd -T` when run as root) and reports the `file:line` that set each value. |
 | **One OS only** | Debian-only, RHEL-only or Windows-only scripts, each with its own output format. | One CLI picks the package manager, MAC module, firewall and update mechanism from `/etc/os-release`, and audits Windows and macOS natively. All three produce the same report, baseline, SARIF and remediation formats. |
 | **Point-in-time audits** | You run a report once, and then nobody notices when settings change. | It saves deterministic JSON baselines, and `diff` exits non-zero on drift (CI and cron friendly). |
@@ -181,7 +196,9 @@ On Windows and macOS, a different fact source feeds the same report model:
  macos.py     fdesetup · spctl · csrutil · socketfilterfw · launchctl ·             │   ├─ drift.py baselines
               sysadminctl · netstat · lsof · preference plists ──► Python rules ────┘   ├─ remediate_windows.py (PowerShell)
                                                                                         ├─ remediate.py (bash, macOS-aware)
-                                                                                        └─ sarif.py · JSON · tables
+ windows_cve.py  build + KBs ─► Microsoft Security Update Guide ─┐                      └─ sarif.py · JSON · tables
+ macos_cve.py    version     ─► SOFA feed + CVE records (CVSS)  ─┼─► CVEScanResult ─► correlator.py (ports, KEV)
+ os_advisories.py               CISA KEV · SQLite feed cache    ─┘
 ```
 
 ## Installation
@@ -228,8 +245,9 @@ deb-sec-audit scan --save-baseline baseline.json --remediate-out remediate.sh
 ```
 
 The same commands work in Windows cmd and PowerShell and on macOS. There, `scan` runs the
-native Windows or macOS controls, `--offline` and `--skip-cve` have nothing to change
-(there is no package CVE scan), and `--remediate-out` writes PowerShell on Windows.
+native Windows or macOS controls and the OS CVE scan; `--offline` reads the cached
+Microsoft or Apple data, `--skip-cve` skips the OS CVE scan, and `--remediate-out`
+writes PowerShell on Windows.
 
 ```powershell
 deb-sec-audit scan --save-baseline baseline.json --sarif-out results.sarif --remediate-out remediate.ps1
@@ -289,18 +307,23 @@ Code scanning must be available for the repository: it is free for public reposi
 and needs GitHub Code Security on private ones. Each host gets its own
 `automationDetails` category (`deb-sec-audit/<hostname>/`), so several hosts can upload
 to one repository. Package results point at the package database: `var/lib/dpkg/status`,
-`var/lib/rpm/rpmdb.sqlite` or `lib/apk/db/installed`.
+`var/lib/rpm/rpmdb.sqlite` or `lib/apk/db/installed`. Windows and macOS CVE results
+point at where the OS records its build (the `CurrentVersion` registry key or
+`SystemVersion.plist`), link to the Microsoft or Apple advisory, name the update that
+fixes them, and carry an `exploited-in-the-wild` tag where it applies.
 
 ### Cache management
 
 ```bash
-deb-sec-audit cache-stats            # entries, fresh/stale counts, schema, size, ecosystems
+deb-sec-audit cache-stats            # entries, fresh/stale counts, schema, size, ecosystems, feeds
 deb-sec-audit clear-cache
 DEB_SEC_AUDIT_CACHE_DB=/srv/osv.db deb-sec-audit scan --offline   # or --cache-db PATH
 ```
 
 Online scans refresh entries older than 24 hours. `--offline` accepts stale entries and
-reports any source package that was never cached.
+reports any source package that was never cached. The same SQLite file (schema v3) also
+holds the Windows and macOS advisory feeds; see
+[OS CVE scanning](#os-cve-scanning-windows-and-macos) for how long each is kept.
 
 The cache stores trimmed raw OSV records and normalises them on read, so future scoring
 changes never need a refetch.
@@ -362,7 +385,8 @@ reads it correctly.
 - **Manual review only:** BitLocker, Secure Boot, memory integrity, Tamper Protection,
   installing updates, the built-in Administrator account and third-party antivirus.
   These are listed with instructions, because changing them blindly can lock people out
-  or leave a machine unable to boot.
+  or leave a machine unable to boot. When the CVE scan found missing updates, the list
+  starts with `[os.updates]`: the KBs to install and a Microsoft Update Catalog link.
 - **Robustness:** a failing step logs a warning and the script continues. At the end it
   says whether a restart is needed.
 
@@ -382,7 +406,10 @@ sudo ./remediate.sh --apply
   - the SSH settings when Remote Login is on, without GNU `sed -i`; launchd starts
     `sshd` per connection, so no reload is needed
 - **Left to their configuration profile:** settings that a profile manages.
-- **Manual review only:** FileVault, SIP, screen lock and sharing services.
+- **Manual review only:** FileVault, SIP, screen lock and sharing services, plus
+  `[os.updates]` (the missing macOS releases and `softwareupdate --install --all
+  --restart`) when the CVE scan found any. Installing OS updates restarts the Mac, so the
+  script never does it.
 
 ## Checks performed
 
@@ -475,13 +502,77 @@ packages are the ones most likely to miss security updates.
 - **Severity inheritance.** A severity-less notice (`USN-*`, `DSA-*`) inherits the
   rating of the sibling advisory that shares its CVE.
 
+## OS CVE scanning (Windows and macOS)
+
+OSV has no advisories for the Windows and macOS operating systems, so `scan` asks the
+vendors' own data instead.
+
+**Windows.** The collector reads the build, `UBR`, `DisplayVersion` (or `ReleaseId`),
+installation type (client, server, Server Core), native CPU architecture and installed
+KBs (`Get-HotFix`). From these it derives the product name the **Microsoft Security
+Update Guide** uses, for example `Windows 11 Version 24H2 for x64-based Systems` or
+`Windows Server 2022 (Server Core installation)`. Then, starting with the newest
+monthly release:
+
+1. It lists every CVE fixed for that product in that release, with Microsoft's severity,
+   CVSS score and the KB articles and build numbers that fix it.
+2. A CVE is **fixed** when the installed build is at least the lowest build of a regular
+   security update that fixes it, or when one of its KBs is installed. Hotpatch updates
+   count only when installed, because their build numbers sit below the month's
+   cumulative update.
+3. Cumulative updates contain every earlier fix, so the walk stops at the first month in
+   which every CVE is fixed. It goes back at most 24 months.
+
+Missing CVEs are grouped by component, taken from the CVE title (`Windows SMB Server
+Remote Code Execution Vulnerability` → `Windows SMB Server`). That is what the
+correlator matches to listening ports: SMB Server (445/139), Remote Desktop Services
+(3389), RPC runtime (135), HTTP.sys and IIS (80/443), WinRM (5985/5986), DNS Server, LDAP,
+Kerberos, DHCP, MSMQ, NFS, IKE, RRAS, SNMP and WSUS. Client-side components are never
+matched to a port. Microsoft's severity sets the label (Important → HIGH); the CVSS
+score is kept alongside.
+
+**macOS.** The [SOFA](https://sofa.macadmins.io) feed (Mac Admins Open Source) lists
+every macOS security release with the CVEs it fixes and which ones were actively
+exploited. A CVE is missing when a release of the installed major version that is newer
+than this Mac fixes it. A Rapid Security Response such as `26.2 (a)` sorts after `26.2`.
+Each missing release becomes one finding. Apple publishes no CVSS, so each CVE is scored
+from its CVE record: the vendor's score first, then CISA's ADP score, CVSS v3.x before
+v4.0. Apple patches the three newest macOS versions, so an older one is reported as no
+longer supported, as is a version missing from the feed.
+
+**Exploited in the wild.** CISA's Known Exploited Vulnerabilities catalog, plus Apple's
+own flags from SOFA, mark CVEs exploited in the wild. Any finding with one is CRITICAL
+(see the [risk model](#risk-model)).
+
+**Network endpoints and caching.** All requests are HTTPS GETs. Everything is cached in
+the advisory SQLite file, so `--offline` reproduces the last online scan exactly. If
+you run the tool behind a firewall, allow these hosts:
+
+| Data | URL | Kept |
+|------|-----|------|
+| Microsoft release list | `api.msrc.microsoft.com/cvrf/v3.0/updates` | 24 hours |
+| Fixed CVEs per product and month | `api.msrc.microsoft.com/sug/v2.0/en-US/affectedProduct` | until Microsoft revises that month |
+| CVE titles and components | `api.msrc.microsoft.com/sug/v2.0/en-US/vulnerability` | 7 days |
+| macOS releases and CVEs | `sofafeed.macadmins.io/v1/macos_data_feed.json` | 24 hours |
+| CVSS for macOS CVEs | `raw.githubusercontent.com/CVEProject/cvelistV5/...` | 7 days (1 day while unscored) |
+| Exploited CVEs | `www.cisa.gov/.../known_exploited_vulnerabilities.json` | 24 hours |
+
+A typical first scan takes about 5 seconds on an up-to-date Windows PC and about 15
+seconds on one that is a month behind; scans after that come from the cache.
+`cve.os_patch` in the JSON report holds the installed and latest build or version, the
+latest update, the missing updates, the releases checked and whether the release is
+still supported.
+
 ## Risk model
 
-Each vulnerable package gets two deterministic ratings.
+Each vulnerable package (Windows: component; macOS: missing update) gets two
+deterministic ratings.
 
 ### 1. Policy tier (`effective_risk`)
 
-This tier is used for gating (`--fail-on-critical`):
+This tier is used for gating (`--fail-on-critical`). An advisory known to be exploited
+in the wild (CISA KEV, or Microsoft's or Apple's own flag) makes the finding
+**CRITICAL** whatever its exposure. Otherwise:
 
 | Exposure | Sandboxed (`NoNewPrivileges=yes` + `ProtectSystem=strict\|full`) | Tier |
 |----------|-------------------------------|------|
@@ -490,6 +581,10 @@ This tier is used for gating (`--fail-on-critical`):
 | Loopback only (`127.0.0.0/8`, `::1`) | yes | **LOW** |
 | Loopback only | no / unknown | advisory severity |
 | No attributed socket | n/a | advisory severity |
+
+Sockets are attributed to a Linux package by process name or the unit's main PID, and to
+a Windows component by port. Sandboxing is not assessed on Windows or macOS (it counts
+as unknown).
 
 ### 2. Numeric score (`effective_score`)
 
@@ -501,7 +596,7 @@ R_eff = min(10.0, S_base × W_net × W_sand × W_kern)
 
 | Factor | Value |
 |--------|-------|
-| `S_base` | The package's highest advisory base score. This is the CVSS v3 base score when the severity came from CVSS, otherwise the band midpoint of the distro or database rating (LOW 2.0, MEDIUM 5.5, HIGH 8.0, CRITICAL 9.5). Unrated advisories count as 5.5, but only when nothing in the package is rated. |
+| `S_base` | The package's highest advisory base score. This is the CVSS base score when the severity came from CVSS (macOS CVEs, most Linux advisories), otherwise the band midpoint of the distro, vendor (Microsoft) or database rating (LOW 2.0, MEDIUM 5.5, HIGH 8.0, CRITICAL 9.5). Unrated advisories count as 5.5, but only when nothing in the package is rated. |
 | `W_net` | `1.30` non-loopback listener · `1.00` local CLI/IPC (no listener) · `0.50` loopback-only listener |
 | `W_sand` | `0.70` strict systemd sandbox · `1.00` partial sandbox or no daemon · `1.25` unsandboxed or unknown active daemon |
 | `W_kern` | Linear from `0.85` (100% of kernel CIS controls pass) to `1.15` (0%), rounded to 3 decimals; `1.00` if no kernel control could be read |
@@ -524,11 +619,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v0.4.0
+      A U D I T   v0.5.0
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 0.4.0 ─────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 0.5.0 ─────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9                                                           │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 2 skipped)  Kernel CIS: 57%            │
@@ -565,10 +660,15 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────── deb-sec-audit 0.4.0 ────────────────────────╮
-│ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605) │
-│ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)    │
-╰─────────────────────────────────────────────────────────────────────╯
+╭──────────────────────────────── deb-sec-audit 0.5.0 ─────────────────────────────────╮
+│ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
+│ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
+│ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
+│ 2026-Nov)  1 update(s) missing                                                       │
+│ Missing updates: KB5000300 (2026-Nov, build 10.0.26100.3000)                         │
+│ OS CVEs not yet fixed: 412 (C:21 H:385 M:4 L:2 ?:0)  Exploited in the wild: 1        │
+│ Cache: 1 hit / 1 miss                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────╯
                                                   Hardening controls
 ┏━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
 ┃ Status ┃ Control                        ┃ Sev  ┃ Expected             ┃ Actual              ┃ Evidence             ┃
@@ -596,7 +696,18 @@ The same scan on Windows (excerpt):
 │ tcp   │ 127.0.0.1  │ 8080 │ devserver                    │ loopback │
 │ udp   │ 192.0.2.10 │ 137  │ System                       │ public   │
 └───────┴────────────┴──────┴──────────────────────────────┴──────────┘
-- Package CVE scanning covers Linux distributions (OSV has no Windows OS advisories); the patch level is checked by win.updates.*
+                              Correlated host risk (top 25)
+┏━━━━━━━━━━┳━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┳━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Risk     ┃ R_eff ┃ Base ┃ Component              ┃ Exposure ┃ Sandbox ┃ Context               ┃
+┡━━━━━━━━━━╇━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━╇━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━┩
+│ CRITICAL │ 10.0  │ 9.5  │ Windows SMB Server     │ public   │ unknown │ Listens on a non-     │
+│          │       │      │                        │          │         │ loopback interface... │
+│ CRITICAL │ 8.0   │ 8.0  │ Windows Common Log     │ none     │ n/a     │ Known exploited in    │
+│          │       │      │ File System Driver     │          │         │ the wild (CVE-...)    │
+│ HIGH     │ 8.0   │ 8.0  │ Windows Kernel         │ none     │ n/a     │ No listening socket   │
+│ ...      │       │      │                        │          │         │                       │
+└──────────┴───────┴──────┴────────────────────────┴──────────┴─────────┴───────────────────────┘
+Effective risk: CRITICAL=14  HIGH=201  MEDIUM=3  LOW=1   max R_eff: 10.0
 ```
 
 ## Testing on real distributions
@@ -670,7 +781,12 @@ The tests use only synthetic fixtures:
 - macOS `fdesetup`, `spctl`, `csrutil`, `socketfilterfw`, `launchctl` (both formats),
   `sysadminctl`, BSD `netstat` and `lsof -F` output, plus binary and XML plists
 - mocked OSV HTTP transports and temporary SQLite caches
+- a fake advisory server standing in for the Microsoft Security Update Guide (with
+  OData paging and filters), SOFA, CVE records and CISA KEV
 - the lab fixtures themselves
+
+Every test gets its own temporary cache, and real network access is blocked: a test
+that forgets to mock HTTP fails at once.
 
 The suite runs on Linux, macOS and Windows; platform-specific tests are skipped
 elsewhere. Where PowerShell or bash is available:
@@ -683,6 +799,8 @@ CI also:
 
 - runs the suite on Windows and macOS (Apple silicon and Intel) runners, including a
   **live audit** of the runner
+- runs the **live OS CVE scan** on each runner against Microsoft's and Apple's data,
+  then repeats it with `--offline` and requires the same result from the cache
 - checks the native report and validates its SARIF against the official OASIS SARIF
   2.1.0 schema
 - **applies the remediation on the throwaway runner**, then re-scans: every fix that
@@ -711,8 +829,16 @@ CI also:
 - **Windows and macOS:**
   - The controls are a curated, high-value subset of the CIS benchmarks, not the full
     benchmark.
-  - There is no OS CVE scan, because OSV has no Windows or macOS advisories; patch age
-    and update settings are checked instead.
+  - The OS CVE scan covers the operating system itself: Windows components serviced by
+    the cumulative update, and macOS releases. Installed applications (Office, .NET,
+    Edge, Homebrew packages) are not scanned.
+  - Windows: the Microsoft Security Update Guide API behind Microsoft's own portal is
+    used, because the documented CVRF documents are about 20 MB per month; a CVE whose
+    fix names no build number is counted as undetermined (`os_patch.undetermined`).
+    Components are matched to ports by name, which is a fixed mapping.
+  - macOS: only releases of the installed major version are compared, since Apple does
+    not say which CVEs fixed in a newer major version also affect older ones. "Supported"
+    means one of the three newest major versions in the SOFA feed.
   - Domain Group Policy overrides local fixes made by `remediate.ps1`.
   - The Security Center `productState` decoding used for third-party antivirus is
     undocumented (though stable for years).

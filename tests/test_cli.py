@@ -11,11 +11,14 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 import test_macos
+import test_os_cve
 import test_windows
 from deb_sec_audit import __author__, __email__, __version__
 from deb_sec_audit import cli as cli_module
 from deb_sec_audit.banner import banner_enabled, logo_lines, print_banner, render_banner
 from deb_sec_audit.cli import app
+from deb_sec_audit.macos_cve import scan_macos
+from deb_sec_audit.windows_cve import scan_windows
 from test_sarif import assert_valid_sarif
 
 AUTHOR = f"{__author__} <{__email__}>"
@@ -81,8 +84,16 @@ def test_scan_on_windows_runs_native_controls(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     report = test_windows.failing_report()
+    fake = test_os_cve.FakeAdvisories()
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
     monkeypatch.setattr(cli_module, "run_windows_audit", lambda: report)
+    monkeypatch.setattr(
+        cli_module,
+        "scan_windows",
+        lambda target, cache, offline=False: scan_windows(
+            target, cache, client=fake.client(), offline=offline
+        ),
+    )
     runner = CliRunner()
 
     text = runner.invoke(app, ["scan"], env={"COLUMNS": "200"})
@@ -90,6 +101,9 @@ def test_scan_on_windows_runs_native_controls(
     assert "Windows 11 Pro 24H2" in text.output
     assert "win.firewall.public" in text.output
     assert "Kernel CIS" not in text.output
+    assert "Microsoft patch level:" in text.output and "1 update(s) missing" in text.output
+    assert "KB5000300 (2026-Nov, build 10.0.26100.3000)" in text.output
+    assert "Component" in text.output and "Windows SMB Server" in text.output
 
     sarif = tmp_path / "out.sarif"
     baseline = tmp_path / "base.json"
@@ -102,8 +116,11 @@ def test_scan_on_windows_runs_native_controls(
     assert platform["supported"] is True and platform["family"] == "windows"
     assert platform["version_id"] == "10.0.26100.2605"
     assert payload["host"]["os"] == "Windows 11 Pro 24H2 (build 26100.2605)"
-    assert payload["cve"] is None
-    assert any("win.updates.*" in note for note in payload["notes"])
+    cve = payload["cve"]
+    assert cve["source"] == "msrc" and payload["host"]["ecosystem"] == cve["ecosystem"]
+    assert cve["os_patch"]["missing_updates"] == ["KB5000300 (2026-Nov, build 10.0.26100.3000)"]
+    assert cve["exploited_cves"] == ["CVE-2026-0302"]
+    assert payload["correlation"]["counts"]["CRITICAL"] >= 2
     assert any("PowerShell remediation script" in note for note in payload["notes"])
 
     doc = json.loads(sarif.read_text(encoding="utf-8"))
@@ -113,12 +130,16 @@ def test_scan_on_windows_runs_native_controls(
         for r in doc["runs"][0]["results"]
     }
     assert "HKLM/SYSTEM/CurrentControlSet/Control/Lsa" in uris
+    assert "HKLM/SOFTWARE/Microsoft/Windows%20NT/CurrentVersion" in uris  # OS CVEs
     assert doc["runs"][0]["properties"]["distro"] == "windows"
 
     snapshot = json.loads(baseline.read_text(encoding="utf-8"))
     assert snapshot["host"]["family"] == "windows"
     assert "win.uac.enabled" in snapshot["controls"]
+    assert snapshot["cve_scanned"] is True
+    assert "Windows SMB Server::CVE-2026-0301" in snapshot["vulnerabilities"]
     assert script.read_bytes().startswith(b"\xef\xbb\xbf#Requires -Version 5.1")
+    assert "[os.updates]" in script.read_text(encoding="utf-8-sig")
 
 
 def test_windows_remediation_note_suggests_ps1_extension(
@@ -143,8 +164,16 @@ def test_scan_on_macos_runs_native_controls(
         calls.append(use_sshd_t)
         return test_macos.audit(root, is_root=False)
 
+    fake = test_os_cve.FakeAdvisories()
     monkeypatch.setattr(cli_module, "current_system", lambda: "darwin")
     monkeypatch.setattr(cli_module, "run_macos_audit", fake_audit)
+    monkeypatch.setattr(
+        cli_module,
+        "scan_macos",
+        lambda target, cache, offline=False: scan_macos(
+            target, cache, client=fake.client(), offline=offline
+        ),
+    )
     sarif = tmp_path / "out.sarif"
     script = tmp_path / "remediate.sh"
     result = CliRunner().invoke(
@@ -165,10 +194,13 @@ def test_scan_on_macos_runs_native_controls(
     assert payload["host"]["platform"]["family"] == "macos"
     assert payload["host"]["os"] == "macOS 15.3.2 (24D81)"
     assert payload["hardening"]["score"] == 100.0
-    assert any("mac.updates.*" in note for note in payload["notes"])
+    cve = payload["cve"]
+    assert cve["source"] == "apple" and cve["os_patch"]["product"] == "macOS Sequoia 15"
+    assert cve["os_patch"]["missing_updates"] == ["macOS Sequoia 15.8", "macOS Sequoia 15.4"]
     assert any("Not running as root" in note for note in payload["hardening"]["notes"])
     assert_valid_sarif(json.loads(sarif.read_text(encoding="utf-8")))
     assert script.read_text(encoding="utf-8").startswith("#!/usr/bin/env bash")
+    assert "[os.updates]" in script.read_text(encoding="utf-8")
 
 
 def test_scan_on_unsupported_os_explains_and_exits_zero(

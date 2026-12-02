@@ -11,6 +11,10 @@ check_native_report.py compare BEFORE.json AFTER.json SCRIPT
     before must now pass, unless the script left it for manual review (a
     configuration profile or Group Policy owns it). No control may regress.
 
+check_native_report.py offline ONLINE.json OFFLINE.json
+    A scan with --offline (cache only) finds the same OS patch level and the
+    same CVEs as the online scan before it.
+
 On GitHub Actions the results are also written as annotations (a notice with
 every control, an error on failure): job logs need admin rights to download,
 annotations are public.
@@ -94,21 +98,64 @@ def check_report(report_path: str, sarif_path: str, schema_path: str) -> None:
         f"{report['host']['os']}: score {report['hardening']['score']}, {len(evaluated)} "
         f"evaluated, {len(report['hardening']['sockets'])} sockets"
     )
+    cve = report.get("cve") or {}
+    patch = cve.get("os_patch") or {}
+    cve_lines = os_cve_lines(cve, patch)
     notes = [f"note: {n}" for n in report.get("notes", []) + report["hardening"].get("notes", [])]
-    annotate("notice", f"native audit ({family})", "\n".join([summary, *rows, *notes]))
+    annotate("notice", f"native audit ({family})", "\n".join([summary, *cve_lines, *rows, *notes]))
+    print("\n".join(cve_lines))
     if len(checks) < 16 or len(evaluated) < 12:
         fail(f"only {len(evaluated)} of {len(checks)} controls evaluated")
     if not report["hardening"]["sockets_available"]:
         fail("listening sockets were not collected")
+    if not patch.get("latest"):
+        fail(f"the {family} OS CVE scan returned no patch data: {cve.get('errors') or cve}")
+    if cve.get("errors"):  # a vendor feed hiccup is worth seeing, not failing CI for
+        annotate("warning", "OS CVE scan", "\n".join(cve["errors"]))
     print(summary)
 
     sarif = load(sarif_path)
     jsonschema.Draft7Validator(load(schema_path)).validate(sarif)
     failed = sum(1 for c in checks if c["status"] == "FAIL")
+    advisories = sum(len(f["vulnerabilities"]) for f in cve.get("findings", []))
     results = len(sarif["runs"][0]["results"])
-    if results != failed:
-        fail(f"SARIF has {results} results for {failed} failed controls")
+    if results != failed + advisories:
+        fail(
+            f"SARIF has {results} results for {failed} failed controls and "
+            f"{advisories} OS advisories"
+        )
     print(f"SARIF valid: {results} results")
+
+
+def os_cve_lines(cve: dict[str, Any], patch: dict[str, Any]) -> list[str]:
+    """Patch level, missing updates and CVE totals of a Windows/macOS scan."""
+    if not patch:
+        return ["OS CVE scan: not run"]
+    state = "up to date" if patch.get("up_to_date") else "MISSING UPDATES"
+    lines = [
+        f"{patch.get('vendor')} patch level: {patch.get('product')} {patch.get('installed')}"
+        f" -> latest {patch.get('latest')} ({patch.get('latest_update')}, "
+        f"{patch.get('latest_release')}): {state}; supported={patch.get('supported')}"
+    ]
+    if patch.get("missing_updates"):
+        lines.append(f"missing: {', '.join(patch['missing_updates'])}")
+    severity = cve.get("severity_counts") or {}
+    counts = " ".join(
+        f"{label}:{severity.get(level, 0)}"
+        for label, level in (
+            ("C", "CRITICAL"),
+            ("H", "HIGH"),
+            ("M", "MEDIUM"),
+            ("L", "LOW"),
+            ("?", "UNKNOWN"),
+        )
+    )
+    exploited = ", ".join(cve.get("exploited_cves") or []) or "none"
+    lines.append(
+        f"OS CVEs not yet fixed: {cve.get('unique_cves', 0)} ({counts}); "
+        f"exploited in the wild: {exploited}"
+    )
+    return lines
 
 
 def manual_controls(script_path: str) -> set[str]:
@@ -153,11 +200,38 @@ def compare(before_path: str, after_path: str, script_path: str) -> None:
     print("remediation round trip OK")
 
 
+def advisories(report: dict[str, Any]) -> set[str]:
+    cve = report.get("cve") or {}
+    return {
+        f"{f['package']}::{v['id']}" for f in cve.get("findings", []) for v in f["vulnerabilities"]
+    }
+
+
+def check_offline(online_path: str, offline_path: str) -> None:
+    online, offline = load(online_path), load(offline_path)
+    cve = offline.get("cve") or {}
+    if not cve.get("offline"):
+        fail("the second scan did not run in offline mode")
+    if cve.get("errors"):
+        fail(f"offline scan errors: {cve['errors']}")
+    patch_on = (online.get("cve") or {}).get("os_patch")
+    if cve.get("os_patch") != patch_on:
+        fail(f"offline patch level differs: {cve.get('os_patch')} != {patch_on}")
+    found_on, found_off = advisories(online), advisories(offline)
+    if found_on != found_off:
+        fail(f"offline CVEs differ: {sorted(found_on ^ found_off)[:10]}")
+    message = f"offline re-scan from cache matches the online scan ({len(found_on)} advisories)"
+    print(message)
+    annotate("notice", "offline scan", message)
+
+
 def main(argv: list[str]) -> None:
     if len(argv) == 4 and argv[0] == "report":
         check_report(*argv[1:])
     elif len(argv) == 4 and argv[0] == "compare":
         compare(*argv[1:])
+    elif len(argv) == 3 and argv[0] == "offline":
+        check_offline(*argv[1:])
     else:
         fail(__doc__ or "usage")
 

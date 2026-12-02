@@ -7,13 +7,17 @@ gets two complementary, fully deterministic ratings:
 **Policy tier** ``effective_risk`` (CRITICAL/HIGH/MEDIUM/LOW), used for gating
 (``--fail-on-critical``). Rules are applied in order:
 
+0. Any advisory known to be exploited in the wild (CISA KEV or the vendor's own
+   flag) -> ``CRITICAL``, whatever the exposure.
 1. Exposed (non-loopback bind) **and** not sandboxed -> ``CRITICAL``.
 2. Exposed **and** sandboxed -> advisory severity raised by one tier.
 3. Loopback-only **and** sandboxed -> ``LOW``.
 4. Loopback-only, not sandboxed -> advisory severity unchanged.
 5. No attributed listening socket -> advisory severity unchanged.
 
-``UNKNOWN`` advisory severity is treated as ``MEDIUM``.
+``UNKNOWN`` advisory severity is treated as ``MEDIUM``. Sockets are attributed by
+process name or main PID (Linux packages) or by port (Windows components such as
+``Windows SMB Server`` -> 445).
 
 **Numeric score** ``effective_score``, used for ranking::
 
@@ -37,7 +41,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal
-from fnmatch import fnmatch
+from fnmatch import fnmatchcase
 from typing import Any
 
 from deb_sec_audit.cve_scanner import PackageFinding
@@ -74,22 +78,26 @@ SAND_LABEL = {
 
 @dataclass(frozen=True)
 class ServiceProfile:
-    """Maps source/binary package name patterns to systemd units and process names.
+    """Maps package (or Windows component) name patterns to services and sockets.
 
-    ``units`` lists the Debian-style name first, then RHEL/SUSE-style names.
+    ``units`` lists the Debian-style systemd name first, then RHEL/SUSE-style names
+    (Windows: the service name). Sockets are attributed by process name, or by
+    ``ports`` for Windows components that run in shared or kernel processes.
+    Patterns match case-insensitively on every OS.
     """
 
     units: tuple[str, ...]
     processes: frozenset[str]
     source_patterns: tuple[str, ...]
+    ports: frozenset[int] = frozenset()
 
     @property
     def unit(self) -> str:
         return self.units[0]
 
     def matches(self, finding: PackageFinding) -> bool:
-        names = (finding.source, finding.package)
-        return any(fnmatch(n, pat) for n in names for pat in self.source_patterns)
+        names = (finding.source.lower(), finding.package.lower())
+        return any(fnmatchcase(n, pat.lower()) for n in names for pat in self.source_patterns)
 
 
 SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
@@ -129,6 +137,61 @@ SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
         frozenset({"redis-server"}),
         ("redis", "redis-server"),
     ),
+)
+
+
+def _windows(service: str, ports: set[int], *patterns: str) -> ServiceProfile:
+    return ServiceProfile((service,), frozenset(), patterns, frozenset(ports))
+
+
+#: Windows components (from Microsoft CVE titles) that serve the network, by port.
+#: Client-side components (``Windows SMB Client``, ``Remote Desktop Client``) are
+#: deliberately absent: a listening port says nothing about them.
+WINDOWS_SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
+    _windows(
+        "LanmanServer",
+        {445, 139},
+        "windows smb",
+        "windows smb server*",
+        "windows smbv3 server*",
+        "windows server message block*",
+    ),
+    _windows(
+        "TermService",
+        {3389},
+        "windows remote desktop services*",
+        "remote desktop services*",
+        "windows remote desktop protocol*",
+        "windows remote desktop gateway*",
+        "remote desktop gateway*",
+    ),
+    _windows(
+        "HTTP",
+        {80, 443},
+        "windows http.sys",
+        "http.sys",
+        "windows http protocol stack*",
+        "microsoft internet information services*",
+        "windows iis*",
+    ),
+    _windows("WinRM", {5985, 5986}, "windows remote management*", "winrm*"),
+    _windows("DNS", {53}, "windows dns server*", "dns server*"),
+    _windows(
+        "NTDS",
+        {389, 636, 3268, 3269},
+        "windows lightweight directory access protocol*",
+        "windows ldap*",
+        "ldap*",
+    ),
+    _windows("Kdc", {88}, "windows kerberos*", "windows kdc proxy*", "kerberos*"),
+    _windows("RpcSs", {135}, "remote procedure call runtime*", "windows remote procedure call*"),
+    _windows("DHCPServer", {67}, "windows dhcp server*", "dhcp server*"),
+    _windows("MSMQ", {1801}, "windows message queuing*", "microsoft message queuing*"),
+    _windows("NfsService", {2049}, "windows network file system*", "windows nfs*"),
+    _windows("IKEEXT", {500, 4500}, "windows internet key exchange*", "windows ike*"),
+    _windows("RemoteAccess", {1723}, "windows routing and remote access service*"),
+    _windows("SNMP", {161}, "windows snmp*", "microsoft snmp*"),
+    _windows("WsusService", {8530, 8531}, "windows server update service*"),
 )
 
 
@@ -274,14 +337,20 @@ def escalate(level: str, tiers: int = 1) -> str:
     return RISK_LEVELS[min(RISK_ORDER[level] + tiers, len(RISK_LEVELS) - 1)]
 
 
-def rate(advisory_severity: str, exposure: str, sandboxed: bool | None) -> tuple[str, str]:
+def rate(
+    advisory_severity: str,
+    exposure: str,
+    sandboxed: bool | None,
+    *,
+    unknown_sandbox: str = "systemd data unavailable",
+) -> tuple[str, str]:
     """Return ``(effective_risk, context_note)`` for one exposure context."""
     base = base_risk(advisory_severity)
     sev_label = advisory_severity if advisory_severity in RISK_ORDER else "UNKNOWN (as MEDIUM)"
     sandbox_word = {
         True: "sandboxed (NoNewPrivileges=yes + ProtectSystem=strict|full)",
         False: "NOT sandboxed",
-        None: "sandboxing unknown (systemd data unavailable)",
+        None: f"sandboxing unknown ({unknown_sandbox})",
     }[sandboxed]
 
     if exposure == "public":
@@ -314,7 +383,8 @@ def rate(advisory_severity: str, exposure: str, sandboxed: bool | None) -> tuple
 
 
 def _profile_for(finding: PackageFinding) -> ServiceProfile | None:
-    for profile in SERVICE_PROFILES:
+    profiles = WINDOWS_SERVICE_PROFILES if finding.resolution == "msrc" else SERVICE_PROFILES
+    for profile in profiles:
         if profile.matches(finding):
             return profile
     return None
@@ -327,15 +397,26 @@ def _attributed_sockets(
     sockets: Sequence[ListeningSocket],
 ) -> list[ListeningSocket]:
     names = {finding.package, finding.source}
+    ports: frozenset[int] = frozenset()
     if profile:
         names |= profile.processes
+        ports = profile.ports
     main_pid = service.main_pid if service else None
     return [
         s
         for s in sockets
         if (s.process is not None and s.process in names)
         or (main_pid is not None and s.pid == main_pid)
+        or s.port in ports
     ]
+
+
+#: Why service sandboxing is unknown, per OS (Linux: systemd was not queryable).
+UNKNOWN_SANDBOX = {
+    "linux": "systemd data unavailable",
+    "windows": "not assessed on Windows",
+    "darwin": "not assessed on macOS",
+}
 
 
 def _sandbox_level(
@@ -359,13 +440,16 @@ def correlate(
     services: Sequence[ServiceSandbox] | None,
     *,
     kernel_pass_ratio: float | None = None,
+    platform: str = "linux",
 ) -> CorrelationResult:
     """Correlate CVE findings with exposure, sandboxing and kernel posture.
 
     ``services=None`` means systemd data was unavailable (sandboxing unknown);
     an empty sequence means systemd was queried and no monitored unit is active.
     ``kernel_pass_ratio`` is the fraction of kernel (sysctl) controls that passed.
+    ``platform`` (``linux``, ``windows``, ``darwin``) only changes the wording.
     """
+    unknown_sandbox = UNKNOWN_SANDBOX.get(platform, UNKNOWN_SANDBOX["linux"])
     by_unit = {s.unit: s for s in services or ()}
     w_kern = kernel_weight(kernel_pass_ratio)
     kern_label = (
@@ -401,7 +485,19 @@ def correlate(
         score = risk_score(s_base, w_net, w_sand, w_kern)
         capped = _dec(s_base) * _dec(w_net) * _dec(w_sand) * _dec(w_kern) > 10
 
-        effective, note = rate(finding.max_severity, exposure, sandboxed)
+        effective, note = rate(
+            finding.max_severity, exposure, sandboxed, unknown_sandbox=unknown_sandbox
+        )
+        exploited = sorted(c for v in finding.vulnerabilities if v.exploited for c in v.cves)
+        if exploited:
+            shown = ", ".join(exploited[:3]) + (
+                f" +{len(exploited) - 3}" if len(exploited) > 3 else ""
+            )
+            effective = "CRITICAL"
+            note = (
+                f"Known exploited in the wild ({shown}; CISA KEV / vendor): CRITICAL "
+                f"whatever the exposure. {note}"
+            )
         note += (
             f" R_eff {score:.1f} = {s_base:.1f} (base) x {w_net:.2f} ({NET_LABEL[exposure]}) "
             f"x {w_sand:.2f} ({SAND_LABEL[level]}) x {w_kern:.3f} ({kern_label})"

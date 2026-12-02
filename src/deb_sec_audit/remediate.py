@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from deb_sec_audit import __version__
+from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import (
     APT_UNATTENDED_KEY,
     APT_UPDATE_KEY,
@@ -39,6 +40,7 @@ from deb_sec_audit.hardening import (
     _ssh_fix_value,
 )
 from deb_sec_audit.macos import SOCKETFILTERFW, UPDATE_CONTROLS
+from deb_sec_audit.patch_advice import os_update_comments
 from deb_sec_audit.remediate_windows import generate_powershell_script
 
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
@@ -353,7 +355,7 @@ def _mac_banner(title: str, checks: Sequence[CheckResult], handled: set[str]) ->
     return lines
 
 
-def _macos_sections(failed: Sequence[CheckResult]) -> list[str]:
+def _macos_sections(failed: Sequence[CheckResult], patch: OSPatchStatus | None = None) -> list[str]:
     by_id = {c.control_id: c for c in failed}
     handled: set[str] = set()
     lines: list[str] = []
@@ -416,8 +418,10 @@ def _macos_sections(failed: Sequence[CheckResult]) -> list[str]:
         lines += ssh
 
     manual = [c for c in failed if c.control_id not in handled]
-    if manual:
+    updates = os_update_comments(patch, "darwin")
+    if manual or updates:
         lines += ["", _RULE, "# Manual review required (not applied automatically)", _RULE]
+        lines += updates
         for check in manual:
             lines.append(f"# [{check.control_id}] {check.title}")
             lines.append(f"#     current: {check.actual}  expected: {check.expected}")
@@ -435,17 +439,19 @@ def generate_script(
     checks: Sequence[CheckResult],
     unexpected_suid: Sequence[str] = (),
     system: str = "linux",
+    patch: OSPatchStatus | None = None,
 ) -> str:
     """Render the remediation script for the failed checks (deterministic output).
 
     ``system`` is ``linux`` or ``darwin`` (bash) or ``windows`` (PowerShell).
+    ``patch`` (Windows and macOS) adds the missing OS updates to the manual list.
     """
     if system == "windows":
-        return generate_powershell_script(checks)
+        return generate_powershell_script(checks, patch)
     failed = [c for c in checks if c.status == FAIL]
     parts = [_HEADER.format(version=__version__).rstrip("\n")]
     if system == "darwin":
-        sections = _macos_sections(failed)
+        sections = _macos_sections(failed, patch)
     else:
         sections = (
             _sysctl_section(failed)
@@ -466,10 +472,11 @@ def write_script(
     path: Path,
     unexpected_suid: Sequence[str] = (),
     system: str = "linux",
+    patch: OSPatchStatus | None = None,
 ) -> Path:
     """Write the script; PowerShell gets a UTF-8 BOM and CRLF for Windows PowerShell 5.1."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = generate_script(checks, unexpected_suid, system)
+    content = generate_script(checks, unexpected_suid, system, patch)
     if system == "windows":
         path.write_text(content, encoding="utf-8-sig", newline="\r\n")
     else:

@@ -4,6 +4,64 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-02
+
+### Added
+
+- **Windows OS CVE scan** from the Microsoft Security Update Guide.
+  - The exact MSRC product is derived from the build, `DisplayVersion`/`ReleaseId`,
+    client or server, Server Core and native architecture, for example
+    `Windows 11 Version 24H2 for x64-based Systems`. Microsoft's own inconsistent
+    spelling (`Windows 11 version 26H1 ...`) is matched case-insensitively.
+  - Monthly releases are walked from the newest until one is fully installed (at most
+    24 months).
+  - A CVE is fixed when the installed `10.0.<build>.<UBR>` reaches the lowest regular
+    security update build, or when one of its KBs is installed. Hotpatch builds count
+    only when installed.
+  - Findings are grouped by component from the CVE title, with Microsoft's severity,
+    CVSS, the fixing KB and the MSRC link.
+- **macOS OS CVE scan** from the SOFA feed: CVEs fixed in releases of the installed
+  major version newer than this Mac, with Rapid Security Responses ordered correctly.
+  - CVSS comes from the CVE records (vendor score first, then CISA ADP; v3.x before v4.0),
+    plus each CVE's impact statement.
+  - Major versions outside Apple's three newest, or missing from the feed, are reported
+    as no longer supported.
+- **Exploited in the wild**: the CISA KEV catalog (plus Apple's flags) marks exploited
+  CVEs. New policy rule 0: any finding with one is CRITICAL whatever its exposure, so
+  `--fail-on-critical` catches it.
+- **Windows components matched to listening ports** in the correlator: SMB Server
+  (445/139), Remote Desktop Services (3389), RPC runtime (135), HTTP.sys/IIS, WinRM, DNS,
+  LDAP, Kerberos, DHCP, MSMQ, NFS, IKE, RRAS, SNMP and WSUS. Client components are never
+  matched. These profiles apply only to Windows findings.
+- **OS patch level** in the summary panel (`Microsoft/Apple patch level`, missing
+  updates, open CVEs, exploited count) and in JSON as `cve.os_patch`. New `cve.source`
+  (`osv`, `msrc`, `apple`), `cve.notes` and `cve.exploited_cves`, and per advisory
+  `exploited`, `fixed_in` and `url`.
+- **Remediation scripts** list the missing updates as `[os.updates]` for manual action:
+  the KB and a Microsoft Update Catalog link, or the macOS releases and `softwareupdate`.
+- **SARIF**: OS CVE rules link to the Microsoft or Apple advisory, say which update fixes
+  them and carry an `exploited-in-the-wild` tag. Results point at the `CurrentVersion`
+  registry key or `SystemVersion.plist`.
+- **Windows collector**: `installation_type`, `edition`, native `arch`, `release_id` and
+  the full installed KB list.
+- **Cache schema v3**: a `feed_cache` table for the Microsoft, SOFA, CVE-record and KEV
+  data. MSRC months are reused until Microsoft revises them, so `--offline` reproduces
+  the last online scan. `cache-stats` lists the feeds.
+- **Tests**: a fake advisory server (MSRC with OData paging and filters, SOFA, CVE
+  records, KEV) covers the new scans. Every test gets a temporary cache, and real network
+  access is blocked.
+- **CI**: the Windows and macOS runners run the live OS CVE scan, then repeat it with
+  `--offline` and require the same result. The patch level and CVE totals are published
+  as annotations.
+
+### Changed
+
+- `scan` on Windows and macOS runs the OS CVE scan instead of noting that OSV has no
+  data; `--offline` and `--skip-cve` now apply there too.
+- The SARIF result count checked in CI includes OS advisories.
+- The risk table names its column `Component` (Windows) or `Fixed by update` (macOS).
+- `ServiceProfile` patterns match case-insensitively on every OS.
+
 ## [0.4.0] - 2026-12-01
 
 ### Added

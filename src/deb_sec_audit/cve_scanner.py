@@ -40,7 +40,7 @@ from deb_sec_audit.platforms import detect_ecosystems
 OSV_API = "https://api.osv.dev/v1"
 BATCH_SIZE = 100
 CACHE_TTL_SECONDS = 24 * 60 * 60
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 DPKG_FORMAT = "${Package}\\t${Version}\\t${source:Package}\\t${source:Version}\\t${Status}\\n"
 RPM_QUERYFORMAT = "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\t%{SOURCERPM}\\n"
 APK_INSTALLED_DB = Path("/lib/apk/db/installed")
@@ -92,12 +92,16 @@ class InstalledPackage:
 
 @dataclass(frozen=True)
 class Vulnerability:
-    """A normalised OSV advisory.
+    """A normalised advisory (OSV, Microsoft or Apple).
 
-    ``severity_source`` records where the label came from (``distro``, ``cvss``,
-    ``database``, ``inherited`` or ``none``). ``score`` is set only when the label
-    was derived from a numeric CVSS v3 score; otherwise :attr:`base_score` uses the
+    ``severity_source`` records where the label came from (``distro``, ``vendor``,
+    ``cvss``, ``database``, ``inherited`` or ``none``). ``score`` is set only when the
+    label was derived from a numeric CVSS score; otherwise :attr:`base_score` uses the
     label's band midpoint, so the number and the label always agree.
+
+    ``exploited`` marks advisories known to be exploited in the wild (CISA KEV or the
+    vendor's own flag); ``fixed_in`` names the update that fixes it and ``url`` its
+    advisory page, when the source provides them.
     """
 
     id: str
@@ -108,6 +112,9 @@ class Vulnerability:
     severity_source: str = "none"
     score: float | None = None
     cvss_score: float | None = None
+    exploited: bool = False
+    fixed_in: str = ""
+    url: str = ""
 
     @property
     def base_score(self) -> float:
@@ -123,6 +130,9 @@ class Vulnerability:
             "cves": list(self.cves),
             "summary": self.summary,
             "modified": self.modified,
+            "exploited": self.exploited,
+            "fixed_in": self.fixed_in,
+            "url": self.url,
         }
 
     @classmethod
@@ -136,6 +146,9 @@ class Vulnerability:
             severity_source=str(data.get("severity_source", "none")),
             score=data.get("score"),
             cvss_score=data.get("cvss_score"),
+            exploited=bool(data.get("exploited", False)),
+            fixed_in=str(data.get("fixed_in", "")),
+            url=str(data.get("url", "")),
         )
 
 
@@ -181,6 +194,47 @@ class PackageFinding:
 
 
 @dataclass
+class OSPatchStatus:
+    """Patch level of the operating system itself (Windows and macOS scans).
+
+    ``installed`` and ``latest`` are build or version strings; ``missing_updates``
+    names the updates that would fix the reported CVEs, newest first.
+    """
+
+    vendor: str
+    product: str
+    installed: str
+    latest: str | None = None
+    latest_update: str | None = None
+    latest_release: str | None = None
+    missing_updates: list[str] = field(default_factory=list)
+    checked_releases: list[str] = field(default_factory=list)
+    supported: bool | None = None
+    undetermined: int = 0
+    data_sources: list[str] = field(default_factory=list)
+
+    @property
+    def up_to_date(self) -> bool:
+        return not self.missing_updates
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vendor": self.vendor,
+            "product": self.product,
+            "installed": self.installed,
+            "latest": self.latest,
+            "latest_update": self.latest_update,
+            "latest_release": self.latest_release,
+            "up_to_date": self.up_to_date,
+            "missing_updates": list(self.missing_updates),
+            "checked_releases": list(self.checked_releases),
+            "supported": self.supported,
+            "undetermined": self.undetermined,
+            "data_sources": list(self.data_sources),
+        }
+
+
+@dataclass
 class CVEScanResult:
     ecosystem: str | None
     ecosystems: list[str] = field(default_factory=list)
@@ -192,6 +246,18 @@ class CVEScanResult:
     offline: bool = False
     errors: list[str] = field(default_factory=list)
     resolution_counts: dict[str, int] = field(default_factory=dict)
+    #: ``osv`` (Linux packages), ``msrc`` (Windows) or ``apple`` (macOS).
+    source: str = "osv"
+    os_patch: OSPatchStatus | None = None
+    #: Informational messages (``errors`` mark an incomplete scan; notes do not).
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def exploited_cves(self) -> list[str]:
+        """CVE identifiers known to be exploited in the wild, across all findings."""
+        return sorted(
+            {c for f in self.findings for v in f.vulnerabilities if v.exploited for c in v.cves}
+        )
 
     @property
     def vulnerability_count(self) -> int:
@@ -225,6 +291,10 @@ class CVEScanResult:
             "uncached": self.uncached,
             "offline": self.offline,
             "errors": list(self.errors),
+            "notes": list(self.notes),
+            "source": self.source,
+            "exploited_cves": self.exploited_cves,
+            "os_patch": self.os_patch.to_dict() if self.os_patch else None,
             "findings": [f.to_dict() for f in self.findings],
         }
 
@@ -574,11 +644,13 @@ def default_cache_path(platform: str | None = None) -> Path:
 
 
 class LocalOSVCache:
-    """SQLite cache of per-package advisory ID lists and trimmed OSV records.
+    """SQLite cache of per-package advisory ID lists, trimmed OSV records and feeds.
 
     Schema v2 stores raw (trimmed) records and normalises them on read; the v0.1
     ``vuln_cache`` table of pre-normalised payloads is dropped on open, and its
-    records are refetched by the next online scan.
+    records are refetched by the next online scan. Schema v3 adds ``feed_cache``:
+    trimmed JSON from the Windows and macOS advisory sources (Microsoft Security
+    Update Guide, SOFA, CISA KEV, CVE records), keyed by feed and key.
     """
 
     def __init__(
@@ -607,6 +679,13 @@ class LocalOSVCache:
                 modified   TEXT NOT NULL,
                 record     TEXT NOT NULL,
                 fetched_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS feed_cache (
+                feed       TEXT NOT NULL,
+                key        TEXT NOT NULL,
+                payload    TEXT NOT NULL,
+                fetched_at REAL NOT NULL,
+                PRIMARY KEY (feed, key)
             );
             CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             DROP TABLE IF EXISTS vuln_cache;
@@ -706,6 +785,46 @@ class LocalOSVCache:
         )
         self._conn.commit()
 
+    # -- advisory feeds (Windows / macOS) -------------------------------------------
+    def get_feeds(self, feed: str, keys: Iterable[str]) -> dict[str, tuple[Any, float]]:
+        """``{key: (payload, fetched_at)}`` for the cached subset of ``keys``.
+
+        Freshness is the caller's decision: feeds differ (a Microsoft release month
+        is keyed by its revision date, CVE records age out after a week).
+        """
+        wanted = sorted(set(keys))
+        out: dict[str, tuple[Any, float]] = {}
+        for start in range(0, len(wanted), 500):
+            chunk = wanted[start : start + 500]
+            placeholders = ",".join("?" * len(chunk))
+            for key, payload, fetched_at in self._conn.execute(
+                f"SELECT key, payload, fetched_at FROM feed_cache "
+                f"WHERE feed=? AND key IN ({placeholders})",
+                (feed, *chunk),
+            ):
+                out[key] = (json.loads(payload), fetched_at)
+        return out
+
+    def get_feed(self, feed: str, key: str) -> tuple[Any, float] | None:
+        return self.get_feeds(feed, [key]).get(key)
+
+    def put_feeds(self, feed: str, items: Iterable[tuple[str, Any]]) -> None:
+        now = self.clock()
+        self._conn.executemany(
+            "INSERT OR REPLACE INTO feed_cache(feed, key, payload, fetched_at) VALUES (?, ?, ?, ?)",
+            [(feed, key, json.dumps(payload, sort_keys=True), now) for key, payload in items],
+        )
+        self._conn.commit()
+
+    def put_feed(self, feed: str, key: str, payload: Any) -> None:
+        self.put_feeds(feed, [(key, payload)])
+
+    def fresh(self, fetched_at: float, max_age: float | None = None) -> bool:
+        """True when an entry fetched at ``fetched_at`` is younger than ``max_age``
+        (default: the cache TTL)."""
+        limit = self.ttl_seconds if max_age is None else max_age
+        return (self.clock() - fetched_at) < limit
+
     # -- maintenance ----------------------------------------------------------------
     def stats(self) -> dict[str, Any]:
         now = self.clock()
@@ -720,6 +839,12 @@ class LocalOSVCache:
             for eco, count in self._conn.execute(
                 "SELECT ecosystem, COUNT(*) FROM package_cache "
                 "GROUP BY ecosystem ORDER BY ecosystem"
+            )
+        ]
+        feeds = [
+            {"feed": feed, "entries": count}
+            for feed, count in self._conn.execute(
+                "SELECT feed, COUNT(*) FROM feed_cache GROUP BY feed ORDER BY feed"
             )
         ]
         oldest, newest = self._conn.execute(
@@ -739,15 +864,16 @@ class LocalOSVCache:
             "package_entries_stale": pkg_total - pkg_fresh,
             "vulnerability_records": vuln_total,
             "ecosystems": ecosystems,
+            "feeds": feeds,
             "oldest_entry_age_seconds": None if oldest is None else round(now - oldest),
             "newest_entry_age_seconds": None if newest is None else round(now - newest),
         }
 
     def clear(self) -> int:
-        removed = self._conn.execute("SELECT COUNT(*) FROM package_cache").fetchone()[0]
-        removed += self._conn.execute("SELECT COUNT(*) FROM vuln_records").fetchone()[0]
-        self._conn.execute("DELETE FROM package_cache")
-        self._conn.execute("DELETE FROM vuln_records")
+        removed = 0
+        for table in ("package_cache", "vuln_records", "feed_cache"):
+            removed += self._conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            self._conn.execute(f"DELETE FROM {table}")
         self._conn.commit()
         self._conn.execute("VACUUM")
         return int(removed)

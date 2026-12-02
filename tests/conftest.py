@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import httpx
 import pytest
 
 from deb_sec_audit._utils import CommandResult
@@ -69,6 +70,23 @@ class FakeRunner:
 
 def ok(stdout: str) -> CommandResult:
     return CommandResult(0, stdout, "")
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache_and_network(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No test touches the user's advisory cache or the real network.
+
+    Tests that exercise HTTP pass an ``httpx.MockTransport``; anything that would
+    reach a real server (OSV, MSRC, SOFA, CVE records, CISA KEV) fails at once.
+    """
+    monkeypatch.setenv("DEB_SEC_AUDIT_CACHE_DB", str(tmp_path_factory.mktemp("cache") / "osv.db"))
+
+    def no_network(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"network disabled in tests: {request.url}", request=request)
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_network)
 
 
 @pytest.fixture

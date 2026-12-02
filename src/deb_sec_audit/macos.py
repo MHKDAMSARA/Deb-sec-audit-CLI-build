@@ -621,8 +621,8 @@ def collect_sockets(runner: CommandRunner) -> list[ListeningSocket] | None:
 # --------------------------------------------------------------------------------------
 
 
-def os_description(runner: CommandRunner) -> tuple[str, str]:
-    """``("macOS 15.3.2 (24D81)", "15.3.2")`` from ``sw_vers``."""
+def sw_vers(runner: CommandRunner) -> dict[str, str]:
+    """``sw_vers`` output as ``{"ProductName": ..., "ProductVersion": ..., ...}``."""
     result = runner([SW_VERS])
     values: dict[str, str] = {}
     if result is not None and result.ok:
@@ -630,6 +630,11 @@ def os_description(runner: CommandRunner) -> tuple[str, str]:
             key, sep, value = line.partition(":")
             if sep:
                 values[key.strip()] = value.strip()
+    return values
+
+
+def os_description(values: dict[str, str]) -> tuple[str, str]:
+    """``("macOS 15.3.2 (24D81)", "15.3.2")`` from :func:`sw_vers` values."""
     version = values.get("ProductVersion") or platform.mac_ver()[0]
     name = " ".join(
         part
@@ -653,7 +658,14 @@ def run_macos_audit(
 ) -> HardeningReport:
     """Run every macOS control; never raises on missing tools or files."""
     report = HardeningReport()
-    report.os_name, report.os_version = os_description(runner)
+    versions = sw_vers(runner)
+    report.os_name, report.os_version = os_description(versions)
+    report.os_facts = {
+        "product_version": report.os_version,
+        "build": versions.get("BuildVersion", ""),
+        # Rapid Security Response / Background Security Improvement suffix, e.g. "(a)".
+        "extra": versions.get("ProductVersionExtra", ""),
+    }
     report.checks.append(check_filevault(runner))
     report.checks.append(check_gatekeeper(runner))
     report.checks.append(check_sip(runner))

@@ -492,7 +492,7 @@ def test_cache_migrates_v01_schema(tmp_path: Path) -> None:
         }
         assert "vuln_cache" not in tables
         assert "vuln_records" in tables
-        assert cache.stats()["schema_version"] == 2
+        assert cache.stats()["schema_version"] == 3
 
 
 # ---------------------------------------------------------------- v0.3: rpm / apk / multi-ecosystem

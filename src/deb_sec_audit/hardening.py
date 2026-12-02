@@ -160,6 +160,9 @@ class HardeningReport:
     sockets_available: bool = False
     os_name: str = ""
     os_version: str = ""
+    #: Raw OS facts for the Windows/macOS CVE scan (build, edition, installed KBs...);
+    #: internal, not part of the JSON report.
+    os_facts: dict[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> int:

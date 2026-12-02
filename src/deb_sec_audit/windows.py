@@ -95,9 +95,13 @@ function Get-Reg([string]$Path, [string]$Name) {
 Get-Fact 'os' {
     $o = Get-CimInstance -ClassName Win32_OperatingSystem
     $cv = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    $sm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
     [ordered]@{ caption = [string]$o.Caption; version = [string]$o.Version
         build = [string]$o.BuildNumber; product_type = [int]$o.ProductType
-        display_version = Get-Reg $cv 'DisplayVersion'; ubr = Get-Reg $cv 'UBR' }
+        display_version = Get-Reg $cv 'DisplayVersion'; ubr = Get-Reg $cv 'UBR'
+        release_id = Get-Reg $cv 'ReleaseId'; edition = Get-Reg $cv 'EditionID'
+        installation_type = Get-Reg $cv 'InstallationType'
+        arch = Get-Reg $sm 'PROCESSOR_ARCHITECTURE' }
 }
 Get-Fact 'is_admin' {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -166,7 +170,8 @@ Get-Fact 'updates' {
         quality_paused_until = Get-Reg $ux 'PauseQualityUpdatesEndTime'
         hotfix_count = $all.Count
         latest_hotfix = if ($last) { $last.InstalledOn.ToString('yyyy-MM-dd') } else { $null }
-        latest_hotfix_id = if ($last) { [string]$last.HotFixID } else { $null } }
+        latest_hotfix_id = if ($last) { [string]$last.HotFixID } else { $null }
+        hotfix_ids = @($all | ForEach-Object { [string]$_.HotFixID } | Sort-Object -Unique) }
 }
 Get-Fact 'smb' {
     $server = try { [bool](Get-SmbServerConfiguration).EnableSMB1Protocol } catch { $null }
@@ -316,6 +321,18 @@ def _parse_day(value: Any) -> date | None:
             return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
         except ValueError:
             return None
+
+
+def windows_os_facts(facts: dict[str, Any]) -> dict[str, Any]:
+    """The OS fact plus the installed KB list, for the Windows CVE scan."""
+    os_info = dict(_fact(facts, "os") or {})
+    if not os_info:
+        return {}
+    updates = _fact(facts, "updates") or {}
+    raw = updates.get("hotfix_ids")
+    ids = raw if isinstance(raw, list) else [raw] if raw else []
+    os_info["hotfix_ids"] = sorted({str(i).strip().upper() for i in ids if str(i).strip()})
+    return os_info
 
 
 def os_description(os_info: dict[str, Any] | None) -> tuple[str, str]:
@@ -1133,6 +1150,7 @@ def evaluate_windows(facts: dict[str, Any], *, today: date) -> HardeningReport:
     report.checks.extend(check_security_settings(facts))
     report.checks.extend(check_accounts(facts))
     report.os_name, report.os_version = os_description(_fact(facts, "os"))
+    report.os_facts = windows_os_facts(facts)
 
     errors = [str(e) for e in facts.get("errors") or [] if isinstance(e, str)]
     failed_facts = {e.partition(":")[0] for e in errors}

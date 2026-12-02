@@ -44,6 +44,11 @@ PACKAGE_DB_URI: dict[str, str] = {
     "rpm": "var/lib/rpm/rpmdb.sqlite",
     "apk": "lib/apk/db/installed",
 }
+#: Where the OS records its own build (the location of Windows and macOS CVE results).
+OS_VERSION_URI: dict[str, str] = {
+    "msrc": "HKLM/SOFTWARE/Microsoft/Windows%20NT/CurrentVersion",
+    "apple": "System/Library/CoreServices/SystemVersion.plist",
+}
 FINGERPRINT_KEY = "debSecAudit/v1"
 
 LEVEL_FOR_SEVERITY: dict[str, str] = {
@@ -137,28 +142,40 @@ def _advisory_rule(vuln: Vulnerability) -> dict[str, Any]:
     cves = ", ".join(vuln.cves)
     summary = vuln.summary or f"Security advisory {vuln.id}"
     description = f"{vuln.id}{f' ({cves})' if cves else ''}: {summary}"
+    uri = vuln.url or f"https://osv.dev/vulnerability/{quote(vuln.id, safe='-._~:')}"
+    if vuln.fixed_in:  # Windows KB or macOS release
+        fix = f"Install {vuln.fixed_in} or any later update."
+        fix_md = f"Install **{vuln.fixed_in}** or any later update."
+    else:
+        fix = (
+            "Install the distribution security update for the affected source "
+            "package: apt-get update && apt-get install --only-upgrade <package>."
+        )
+        fix_md = (
+            "Install the distribution security update: "
+            "`apt-get update && apt-get install --only-upgrade <package>`."
+        )
+    tags = ["security", "vulnerability", vuln.severity.lower()]
+    if vuln.exploited:
+        tags.append("exploited-in-the-wild")
     return {
         "id": vuln.id,
         "name": _rule_name(vuln.id),
         "shortDescription": {"text": summary},
         "fullDescription": {"text": description},
-        "help": {
-            "text": "Install the distribution security update for the affected source "
-            "package: apt-get update && apt-get install --only-upgrade <package>.",
-            "markdown": f"{description}\n\nInstall the distribution security update: "
-            "`apt-get update && apt-get install --only-upgrade <package>`. "
-            f"Details: https://osv.dev/vulnerability/{quote(vuln.id, safe='-._~:')}",
-        },
-        "helpUri": f"https://osv.dev/vulnerability/{quote(vuln.id, safe='-._~:')}",
+        "help": {"text": fix, "markdown": f"{description}\n\n{fix_md} Details: {uri}"},
+        "helpUri": uri,
         "defaultConfiguration": {"level": LEVEL_FOR_SEVERITY[vuln.severity]},
         "properties": _clean(
             {
-                "tags": ["security", "vulnerability", vuln.severity.lower()],
+                "tags": tags,
                 "security-severity": f"{vuln.base_score:.1f}",
                 "precision": "high",
                 "severitySource": vuln.severity_source,
                 "cvssV3BaseScore": vuln.cvss_score,
                 "cves": list(vuln.cves) or None,
+                "exploited": True if vuln.exploited else None,
+                "fixedIn": vuln.fixed_in or None,
             }
         ),
     }
@@ -245,11 +262,20 @@ def _vulnerability_results(
         for vuln in finding.vulnerabilities:
             rules.setdefault(vuln.id, _advisory_rule(vuln))
             cves = f" ({', '.join(vuln.cves)})" if vuln.cves else ""
+            if finding.resolution in OS_VERSION_URI:  # the OS itself (Windows / macOS)
+                affected = (
+                    f"{finding.source} {finding.version} is affected by {vuln.id} "
+                    f"({finding.package}: {vuln.summary or 'security vulnerability'}); "
+                    f"fixed in {vuln.fixed_in or finding.source_version}."
+                )
+            else:
+                affected = (
+                    f"{finding.package} {finding.version} (source {finding.source} "
+                    f"{finding.source_version}) is affected by {vuln.id}{cves}."
+                )
             message = (
-                f"{finding.package} {finding.version} (source {finding.source} "
-                f"{finding.source_version}) is affected by {vuln.id}{cves}. "
-                f"Effective risk {risk.effective_risk}, R_eff {risk.effective_score:.1f}. "
-                f"{risk.context_note}"
+                f"{affected} Effective risk {risk.effective_risk}, "
+                f"R_eff {risk.effective_score:.1f}. {risk.context_note}"
             )
             results.append(
                 {
@@ -269,6 +295,7 @@ def _vulnerability_results(
                             "resolution": finding.resolution,
                             "ecosystem": ecosystem,
                             "advisorySeverity": vuln.severity,
+                            "exploited": True if vuln.exploited else None,
                             "baseScore": vuln.base_score,
                             "packageBaseScore": risk.base_score,
                             "effectiveRisk": risk.effective_risk,
@@ -304,7 +331,9 @@ def build_sarif(
     rules: dict[str, dict[str, Any]] = {}
     results = _control_results(hardening, rules)
     if cve is not None:
-        db_uri = PACKAGE_DB_URI.get(package_manager, DPKG_STATUS_URI)
+        db_uri = OS_VERSION_URI.get(cve.source) or PACKAGE_DB_URI.get(
+            package_manager, DPKG_STATUS_URI
+        )
         results += _vulnerability_results(cve, correlation, ecosystem, rules, db_uri)
 
     ordered_rules = [rules[rule_id] for rule_id in sorted(rules)]

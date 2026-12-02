@@ -25,7 +25,9 @@ from collections.abc import Sequence
 
 from deb_sec_audit import __version__
 from deb_sec_audit import windows as win
+from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import FAIL, CheckResult
+from deb_sec_audit.patch_advice import OS_UPDATES_ID, os_update_advice, os_update_comments
 
 _HEADER = r"""#Requires -Version 5.1
 <#
@@ -371,11 +373,18 @@ def _accounts(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
     return lines
 
 
-def _manual(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
+def _manual(
+    failed: dict[str, CheckResult], handled: set[str], patch: OSPatchStatus | None = None
+) -> list[str]:
     manual = [c for cid, c in sorted(failed.items()) if cid not in handled]
-    if not manual:
+    updates = os_update_comments(patch, "windows")
+    if not manual and not updates:
         return []
     lines = ["", _RULE, "# Manual review required (not changed by this script)", _RULE]
+    if updates:
+        lines += updates
+        advice = os_update_advice(patch, "windows")
+        lines.append(f"Write-Log {quote(f'manual: [{OS_UPDATES_ID}] {advice}')}")
     for check in manual:
         lines.append(f"# [{check.control_id}] {_comment(check.title)}")
         lines.append(
@@ -389,14 +398,19 @@ def _manual(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
     return lines
 
 
-def generate_powershell_script(checks: Sequence[CheckResult]) -> str:
-    """Render ``remediate.ps1`` for the failed Windows checks (deterministic output)."""
+def generate_powershell_script(
+    checks: Sequence[CheckResult], patch: OSPatchStatus | None = None
+) -> str:
+    """Render ``remediate.ps1`` for the failed Windows checks (deterministic output).
+
+    ``patch`` adds the missing Windows security updates to the manual list.
+    """
     failed = {c.control_id: c for c in checks if c.status == FAIL}
     handled: set[str] = set()
     sections: list[str] = []
     for build in (_firewall, _antivirus, _updates, _smb, _registry_fixes, _accounts):
         sections += build(failed, handled)
-    sections += _manual(failed, handled)
+    sections += _manual(failed, handled, patch)
     if not sections:
         sections = ["", "# No remediable findings.", "Write-Log 'nothing to do'"]
     return "\n".join([_HEADER.replace("@@VERSION@@", __version__), *sections, _FOOTER])

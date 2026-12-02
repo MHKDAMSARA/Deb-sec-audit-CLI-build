@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deb-sec-audit"
-version = "0.4.0"
-description = "Deterministic host security auditor for Linux (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, Alpine and more), Windows and macOS: CIS-style hardening checks, distro-aware OSV CVE scanner, host risk correlator, SARIF exporter, drift detector and dry-run remediation."
+version = "0.5.0"
+description = "Deterministic host security auditor for Linux (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, Alpine and more), Windows and macOS: CIS-style hardening checks, distro-aware OSV CVE scanner plus Windows (Microsoft Security Update Guide) and macOS (SOFA) OS CVE scanning, host risk correlator, SARIF exporter, drift detector and dry-run remediation."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -14,6 +14,7 @@ keywords = [
     "security", "linux", "debian", "ubuntu", "rhel", "rocky", "almalinux", "suse",
     "alpine", "cis", "hardening", "cve", "osv", "drift", "audit", "sarif",
     "apparmor", "selinux", "windows", "macos", "bitlocker", "filevault", "defender",
+    "msrc", "patch-tuesday", "cisa-kev",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

@@ -127,6 +127,7 @@ jobs:
           deb-sec-audit scan
           deb-sec-audit scan --json --save-baseline baseline.json --sarif-out results.sarif \
             --remediate-out ${{ matrix.remediation }} > before.json
+          deb-sec-audit scan --offline --json > offline.json
           deb-sec-audit diff baseline.json baseline.json
           deb-sec-audit diff examples/vuln-lab/baseline.json examples/vuln-lab/baseline.json
           deb-sec-audit cache-stats
@@ -135,6 +136,7 @@ jobs:
         run: |
           curl -fsSL https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json -o sarif-schema.json
           python .github/scripts/check_native_report.py report before.json results.sarif sarif-schema.json
+          python .github/scripts/check_native_report.py offline before.json offline.json
 
       - name: Remediation script - parse and dry-run (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
