@@ -105,12 +105,25 @@ def test_current_system(raw: str, expected: str) -> None:
     assert current_system(raw) == expected
 
 
-@pytest.mark.parametrize("system", ["windows", "darwin"])
-def test_non_linux_platforms_are_not_supported(system: str) -> None:
-    host = detect_platform({"ID": "ubuntu", "VERSION_ID": "24.04"}, system)
-    assert not host.supported
+@pytest.mark.parametrize(
+    ("system", "family", "distro"),
+    [("windows", "windows", "windows"), ("darwin", "macos", "macos")],
+)
+def test_windows_and_macos_are_supported_without_osv_data(
+    system: str, family: str, distro: str
+) -> None:
+    host = detect_platform({"ID": "ubuntu", "VERSION_ID": "24.04"}, system)  # ignored off Linux
+    assert host.supported
+    assert (host.family, host.distro_id) == (family, distro)
     assert host.package_manager == "none"
-    assert host.ecosystems == ()
+    assert host.ecosystems == () and host.ecosystem is None
+    assert host.to_dict()["supported"] is True
+
+
+@pytest.mark.parametrize("system", ["freebsd14", "sunos5", "aix"])
+def test_other_systems_are_not_supported(system: str) -> None:
+    host = detect_platform({}, system)
+    assert not host.supported
     assert host.to_dict()["supported"] is False
 
 

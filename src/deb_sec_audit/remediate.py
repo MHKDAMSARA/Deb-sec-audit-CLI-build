@@ -1,6 +1,7 @@
 """Safe, dry-run-by-default remediation script generator.
 
-The generated script:
+Linux and macOS get a bash script (bash 3.2 compatible, as shipped with macOS); Windows
+gets PowerShell (see :mod:`remediate_windows`). The bash script:
 
 * runs in **dry-run mode** unless invoked with ``--apply``;
 * requires root when applying;
@@ -12,9 +13,13 @@ The generated script:
   RHEL-family systems;
 * reloads ``ssh.service`` or ``sshd.service``, whichever the host uses.
 
-AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings are
-listed as commented manual-review guidance. Nothing here modifies the live system;
-it only renders text.
+On macOS it turns on the Application Firewall, stealth mode, Gatekeeper and the
+automatic Software Update settings, disables the guest account and automatic login,
+and hardens ``sshd_config`` when Remote Login is on.
+
+AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings on Linux,
+and FileVault, SIP, screen lock and sharing services on macOS, are listed as commented
+manual-review guidance. Nothing here modifies the live system; it only renders text.
 """
 
 from __future__ import annotations
@@ -33,6 +38,8 @@ from deb_sec_audit.hardening import (
     CheckResult,
     _ssh_fix_value,
 )
+from deb_sec_audit.macos import SOCKETFILTERFW, UPDATE_CONTROLS
+from deb_sec_audit.remediate_windows import generate_powershell_script
 
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-deb-sec-audit.conf"
@@ -143,7 +150,7 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
     return lines
 
 
-def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
+def _ssh_section(failed: Sequence[CheckResult], system: str = "linux") -> list[str]:
     canonical = {f"ssh.{v}": v for v in SSHD_CANONICAL.values()}
     keys = [canonical[c.control_id] for c in failed if c.control_id in canonical]
     if not keys:
@@ -185,7 +192,11 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
         f"        run chmod 0644 {SSHD_DROPIN}",
         "    else",
         "        # No (early enough) Include: prepend settings to the main file instead.",
-        f"        run sed -i {sed_cmds} /etc/ssh/sshd_config",
+        *(
+            _prepend_portable(settings)
+            if system == "darwin"
+            else [f"        run sed -i {sed_cmds} /etc/ssh/sshd_config"]
+        ),
         "    fi",
         '    if [[ "${APPLY}" -eq 1 ]]; then',
         "        if ! sshd -t; then",
@@ -198,10 +209,21 @@ def _ssh_section(failed: Sequence[CheckResult]) -> list[str]:
         "            exit 1",
         "        fi",
         "    fi",
-        "    # Debian/Ubuntu name the unit ssh.service; RHEL-family and SUSE use sshd.service.",
-        "    ssh_unit=sshd.service",
-        "    if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi",
-        '    run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart sshd manually"',
+        *(
+            [
+                "    # launchd starts sshd for each connection: new sessions use the new settings.",
+                '    log "sshd_config updated: new SSH connections use the new settings"',
+            ]
+            if system == "darwin"
+            else [
+                "    # Debian/Ubuntu name the unit ssh.service; RHEL-family and SUSE use "
+                "sshd.service.",
+                "    ssh_unit=sshd.service",
+                "    if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi",
+                '    run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart sshd '
+                'manually"',
+            ]
+        ),
         "else",
         '    log "sshd_config not present; skipping SSH remediation"',
         "fi",
@@ -298,17 +320,140 @@ def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str
     return lines
 
 
-def generate_script(checks: Sequence[CheckResult], unexpected_suid: Sequence[str] = ()) -> str:
-    """Render the remediation script for the failed checks (deterministic output)."""
+# --------------------------------------------------------------------------------------
+# macOS
+# --------------------------------------------------------------------------------------
+
+_SU_PLIST = "/Library/Preferences/com.apple.SoftwareUpdate"
+_LOGINWINDOW_PLIST = "/Library/Preferences/com.apple.loginwindow"
+_RULE = "# =============================================================================="
+
+
+def _prepend_portable(settings: Sequence[str]) -> list[str]:
+    """Prepend lines to sshd_config without GNU ``sed -i`` (BSD sed differs on macOS)."""
+    quoted = " ".join(f"'{s}'" for s in settings)
+    return [
+        '        if [[ "${APPLY}" -eq 1 ]]; then',
+        '            tmp="$(mktemp /etc/ssh/sshd_config.deb-sec-audit.XXXXXX)"',
+        f"            {{ printf '%s\n' {quoted}; cat /etc/ssh/sshd_config; }} > \"${{tmp}}\"",
+        '            cat "${tmp}" > /etc/ssh/sshd_config',
+        '            rm -f "${tmp}"',
+        '            log "prepended settings to /etc/ssh/sshd_config"',
+        "        else",
+        f'            log "dry-run: would prepend to /etc/ssh/sshd_config: {"; ".join(settings)}"',
+        "        fi",
+    ]
+
+
+def _mac_banner(title: str, checks: Sequence[CheckResult], handled: set[str]) -> list[str]:
+    lines = ["", _RULE, f"# {title}", _RULE]
+    for check in checks:
+        handled.add(check.control_id)
+        lines.append(f"#   {check.control_id}: current={check.actual} expected={check.expected}")
+    return lines
+
+
+def _macos_sections(failed: Sequence[CheckResult]) -> list[str]:
+    by_id = {c.control_id: c for c in failed}
+    handled: set[str] = set()
+    lines: list[str] = []
+
+    firewall = [by_id[i] for i in ("mac.firewall", "mac.firewall.stealth") if i in by_id]
+    if firewall:
+        lines += _mac_banner("Application Firewall", firewall, handled)
+        lines.append("backup /Library/Preferences/com.apple.alf.plist")
+        if "mac.firewall" in by_id:
+            lines.append(
+                f"run {SOCKETFILTERFW} --setglobalstate on "
+                '|| log "WARNING: could not enable the Application Firewall"'
+            )
+        if "mac.firewall.stealth" in by_id:
+            lines.append(
+                f"run {SOCKETFILTERFW} --setstealthmode on "
+                '|| log "WARNING: could not enable stealth mode"'
+            )
+
+    if "mac.gatekeeper" in by_id:
+        lines += _mac_banner("Gatekeeper", [by_id["mac.gatekeeper"]], handled)
+        lines += [
+            "# macOS 15+ uses --global-enable; earlier releases --master-enable.",
+            "run spctl --global-enable 2>/dev/null || run spctl --master-enable \\",
+            '    || log "WARNING: enable Gatekeeper in System Settings > Privacy & Security"',
+        ]
+
+    keys = {control_id: control_keys for control_id, _t, control_keys, _s in UPDATE_CONTROLS}
+    updates = [
+        by_id[i] for i in keys if i in by_id and "Managed Preferences" not in by_id[i].location
+    ]
+    if updates:
+        lines += _mac_banner("Software Update", updates, handled)
+        lines.append(f"backup {_SU_PLIST}.plist")
+        for check in updates:
+            for key in keys[check.control_id]:
+                lines.append(f"run defaults write {_SU_PLIST} {key} -bool true")
+
+    guest = by_id.get("mac.accounts.guest")
+    autologin = by_id.get("mac.accounts.autologin")
+    login = [
+        c for c in (guest, autologin) if c is not None and "Managed Preferences" not in c.location
+    ]
+    if login:
+        lines += _mac_banner("Login window", login, handled)
+        lines.append(f"backup {_LOGINWINDOW_PLIST}.plist")
+        if guest in login:
+            lines.append(f"run defaults write {_LOGINWINDOW_PLIST} GuestEnabled -bool false")
+        if autologin in login:
+            lines += [
+                "backup /etc/kcpassword",
+                f"run defaults delete {_LOGINWINDOW_PLIST} autoLoginUser "
+                '|| log "WARNING: could not remove autoLoginUser"',
+                "run rm -f /etc/kcpassword",
+            ]
+
+    ssh = _ssh_section(failed, system="darwin")
+    if ssh:
+        handled.update(c.control_id for c in failed if c.control_id.startswith("ssh."))
+        lines += ssh
+
+    manual = [c for c in failed if c.control_id not in handled]
+    if manual:
+        lines += ["", _RULE, "# Manual review required (not applied automatically)", _RULE]
+        for check in manual:
+            lines.append(f"# [{check.control_id}] {check.title}")
+            lines.append(f"#     current: {check.actual}  expected: {check.expected}")
+            if check.remediation:
+                lines.append(f"#     suggestion: {check.remediation}")
+    return lines
+
+
+# --------------------------------------------------------------------------------------
+# Entry points
+# --------------------------------------------------------------------------------------
+
+
+def generate_script(
+    checks: Sequence[CheckResult],
+    unexpected_suid: Sequence[str] = (),
+    system: str = "linux",
+) -> str:
+    """Render the remediation script for the failed checks (deterministic output).
+
+    ``system`` is ``linux`` or ``darwin`` (bash) or ``windows`` (PowerShell).
+    """
+    if system == "windows":
+        return generate_powershell_script(checks)
     failed = [c for c in checks if c.status == FAIL]
     parts = [_HEADER.format(version=__version__).rstrip("\n")]
-    sections = (
-        _sysctl_section(failed)
-        + _ssh_section(failed)
-        + _apt_section(failed)
-        + _dnf_section(failed)
-        + _manual_section(failed, unexpected_suid)
-    )
+    if system == "darwin":
+        sections = _macos_sections(failed)
+    else:
+        sections = (
+            _sysctl_section(failed)
+            + _ssh_section(failed)
+            + _apt_section(failed)
+            + _dnf_section(failed)
+            + _manual_section(failed, unexpected_suid)
+        )
     if not sections:
         sections = ["", "# No automatically remediable findings.", 'log "nothing to do"']
     parts.extend(sections)
@@ -317,9 +462,17 @@ def generate_script(checks: Sequence[CheckResult], unexpected_suid: Sequence[str
 
 
 def write_script(
-    checks: Sequence[CheckResult], path: Path, unexpected_suid: Sequence[str] = ()
+    checks: Sequence[CheckResult],
+    path: Path,
+    unexpected_suid: Sequence[str] = (),
+    system: str = "linux",
 ) -> Path:
+    """Write the script; PowerShell gets a UTF-8 BOM and CRLF for Windows PowerShell 5.1."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(generate_script(checks, unexpected_suid), encoding="utf-8", newline="\n")
+    content = generate_script(checks, unexpected_suid, system)
+    if system == "windows":
+        path.write_text(content, encoding="utf-8-sig", newline="\r\n")
+    else:
+        path.write_text(content, encoding="utf-8", newline="\n")
     os.chmod(path, 0o750)
     return path

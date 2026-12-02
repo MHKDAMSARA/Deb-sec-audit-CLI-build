@@ -3,6 +3,7 @@
 Maps the running operating system and ``/etc/os-release`` to a distribution
 *family*, its package manager, the mandatory-access-control LSM it normally
 ships with, and the OSV ecosystem strings its advisories are published under.
+Windows and macOS are their own families with native host checks (no OSV data).
 
 Every ecosystem string produced here was verified against the live OSV API: an
 unknown ecosystem makes OSV reject the whole query batch (HTTP 400), so only
@@ -28,6 +29,11 @@ FAMILY_OPENEULER = "openeuler"
 FAMILY_WOLFI = "wolfi"
 FAMILY_ARCH = "arch"
 FAMILY_OTHER = "other"
+FAMILY_WINDOWS = "windows"
+FAMILY_MACOS = "macos"
+
+#: Operating systems with native host checks.
+SUPPORTED_SYSTEMS = frozenset({"linux", "windows", "darwin"})
 
 _FAMILY_BY_ID: dict[str, str] = {
     "debian": FAMILY_DEBIAN,
@@ -109,12 +115,12 @@ class Platform:
 
     @property
     def supported(self) -> bool:
-        """Host checks are implemented for Linux only."""
-        return self.system == "linux"
+        """Native host checks exist for Linux, Windows and macOS."""
+        return self.system in SUPPORTED_SYSTEMS
 
     @property
     def package_manager(self) -> str:
-        return PACKAGE_MANAGER.get(self.family, "unknown") if self.supported else "none"
+        return PACKAGE_MANAGER.get(self.family, "unknown") if self.system == "linux" else "none"
 
     @property
     def expected_mac(self) -> str:
@@ -223,6 +229,12 @@ def detect_ecosystems(os_release: dict[str, str]) -> tuple[str, ...]:
 def detect_platform(os_release: dict[str, str], system: str | None = None) -> Platform:
     """Build a :class:`Platform` from ``os-release`` data and the OS name."""
     name = system or current_system()
+    if name == "windows":
+        return Platform(
+            system=name, distro_id="windows", pretty_name="Windows", family=FAMILY_WINDOWS
+        )
+    if name == "darwin":
+        return Platform(system=name, distro_id="macos", pretty_name="macOS", family=FAMILY_MACOS)
     if name != "linux":
         return Platform(system=name)
     return Platform(

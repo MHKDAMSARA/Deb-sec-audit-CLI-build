@@ -4,6 +4,77 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- **Native Windows audit** (Windows 10/11, Windows Server 2016+), with 23 controls:
+  - firewall profiles (effective `ActiveStore` policy, inbound default, `MpsSvc` state)
+  - Defender real-time protection, or a third-party antivirus through Security Center
+  - signature age and Tamper Protection
+  - BitLocker: `Get-BitLockerVolume` when elevated, Explorer's
+    `System.Volume.BitLockerProtection` otherwise
+  - Secure Boot and memory integrity (HVCI)
+  - Windows Update policy, service state and pauses, and patch age (≤ 45 days)
+  - SMBv1 server and client, and RDP NLA with Group Policy precedence
+  - UAC (three controls), LSA protection and WDigest
+  - built-in Guest and Administrator accounts
+  - minimum password length and lockout threshold; `net accounts` is parsed by position
+    in any display language
+
+  The facts come from one read-only PowerShell script (5.1, or 7 as a fallback), passed
+  in plain text with `-Command` so process logs show exactly what ran. Its output is
+  ASCII-only JSON, and every rule is evaluated in pure Python. It needs no administrator
+  rights.
+- **Windows listening sockets** from `Get-NetTCPConnection` / `Get-NetUDPEndpoint`, with
+  process names and, for `svchost`, the services it hosts. Dynamic-range UDP endpoints
+  are left out so drift diffs stay quiet.
+- **Native macOS audit** (macOS 12+), with 16 controls plus OpenSSH:
+  - FileVault, Gatekeeper and SIP
+  - Application Firewall and stealth mode
+  - four Software Update settings; configuration profiles take precedence
+  - Remote Login, Screen Sharing, File Sharing and Remote Apple Events, from launchd
+    overrides (both `launchctl` formats) and listening ports
+  - guest user, automatic login and screen lock
+  - the `ssh.*` controls whenever Remote Login is on
+  - sockets from BSD `netstat`, with owners from `lsof -F`
+- **`remediate.ps1` for Windows.** It is dry-run by default, and `-Apply` requires an
+  elevated PowerShell.
+  - Before any change it saves the registry keys (`reg export`), the firewall policy
+    (`netsh advfirewall export`) and the security policy (`secedit /export`) to a
+    `%ProgramData%` backup folder readable only by Administrators and SYSTEM.
+  - It fixes the firewall, Defender, automatic updates, SMBv1, RDP NLA, UAC, LSA
+    protection, WDigest, Guest, and password and lockout policy.
+  - It lists BitLocker, Secure Boot, memory integrity, Tamper Protection, update
+    installation, the Administrator account and third-party antivirus for manual review.
+  - It reports warnings and when a restart is needed, and is written as UTF-8 with BOM
+    and CRLF for Windows PowerShell 5.1.
+- **macOS remediation** in the bash script (bash 3.2 compatible):
+  - Application Firewall, stealth mode and Gatekeeper
+  - Software Update settings (unless a profile manages them)
+  - Guest user off and automatic login removed
+  - SSH hardening without GNU `sed -i` or systemd
+- **Shared `ControlSpec`** helper for declaring controls, and `os_name` / `os_version`
+  in the hardening report.
+- **CI** runs a live audit on the Windows and macOS runners and validates the report
+  and SARIF. It also checks the generated script (PowerShell parser or `bash -n`, then
+  a dry-run). Finally it **applies the remediation on the throwaway runner and
+  re-scans**: every fix that takes effect at once must pass, and nothing may regress.
+
+### Changed
+
+- `scan` runs the native controls on Windows and macOS instead of printing a
+  "Linux only" notice. Only other operating systems still get the notice
+  (`"supported": false`).
+- The summary panel on Windows and macOS shows the real OS name and build. The JSON
+  `host.os`, `platform.version_id` and SARIF `distro` are filled in for every OS.
+- The banner tagline is now "Linux · Windows · macOS security auditor", on its own line.
+- In the controls table, control IDs no longer wrap, and the severity column reads
+  `MED` instead of `MEDI`.
+- `run_command` replaces undecodable bytes instead of raising, which matters for
+  localized Windows tools that print in the OEM code page.
+- `write_script` and `generate_script` take `system=` (`linux`, `darwin` or `windows`).
+
 ## [0.3.0] - 2026-12-01
 
 ### Added

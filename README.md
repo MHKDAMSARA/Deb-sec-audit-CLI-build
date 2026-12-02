@@ -3,37 +3,59 @@
 [![CI](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/actions/workflows/ci.yml/badge.svg)](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)
 ![Linux](https://img.shields.io/badge/audits-Debian%20%7C%20Ubuntu%20%7C%20RHEL%20%7C%20Rocky%20%7C%20Alma%20%7C%20SUSE%20%7C%20Alpine-orange)
-![CLI](https://img.shields.io/badge/CLI-Linux%20%7C%20Windows%20%7C%20macOS-lightgrey)
+![Native](https://img.shields.io/badge/native%20checks-Linux%20%7C%20Windows%20%7C%20macOS-blue)
 ![SARIF](https://img.shields.io/badge/SARIF-v2.1.0-informational)
 ![Deterministic](https://img.shields.io/badge/AI%2FLLM-none%20%E2%80%94%20100%25%20rule--based-success)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
-**Deterministic Linux security auditing, distro-aware CVE scanning, host risk
-correlation and configuration drift detection, all in one small CLI.**
+**Deterministic security auditing for Linux, Windows and macOS: CIS-style hardening
+checks, distro-aware CVE scanning, host risk correlation and configuration drift
+detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
-`deb-sec-audit` checks a Linux host against CIS-derived controls:
+`deb-sec-audit scan` runs the native checks of the machine it is on.
 
-- kernel `sysctl` settings
-- the OpenSSH daemon, including `Include` drop-ins and `sshd -T`
-- the firewall (ufw, firewalld or nftables) and SUID/SGID binaries
-- mandatory access control (AppArmor or SELinux)
-- automatic security updates (APT, dnf-automatic or SUSE)
-- `/tmp` and `/dev/shm` mount options
-- `systemd` sandboxing
+- **Linux:**
+  - kernel `sysctl` settings
+  - the OpenSSH daemon, including `Include` drop-ins and `sshd -T`
+  - the firewall (ufw, firewalld or nftables) and SUID/SGID binaries
+  - AppArmor or SELinux
+  - automatic security updates (APT, dnf-automatic or SUSE)
+  - `/tmp` and `/dev/shm` mount options
+  - `systemd` sandboxing
+  - OSV advisories for every installed package, resolved through the distribution's
+    **source** packages
+- **Windows 10/11 and Server 2016+:**
+  - firewall profiles, Microsoft Defender (or another registered antivirus) and
+    signature age
+  - BitLocker, Secure Boot and memory integrity
+  - Windows Update policy and patch age
+  - SMBv1 and RDP Network Level Authentication
+  - UAC, LSA protection and WDigest
+  - Guest and Administrator accounts, password and lockout policy
+  - listening sockets
+- **macOS 12+:**
+  - FileVault, Gatekeeper and SIP
+  - Application Firewall and stealth mode
+  - automatic Software Update settings
+  - Remote Login, Screen Sharing, File Sharing and Remote Apple Events (OpenSSH controls
+    too when Remote Login is on)
+  - guest user, automatic login and screen lock
+  - listening sockets
 
-It also finds the OSV advisories that affect your installed packages, resolved through
-each distribution's **source** packages, and scores each one by how reachable and
-confined it really is: `R_eff = min(10, S_base × W_net × W_sand × W_kern)`. Results go
-to the terminal, JSON, drift baselines, a dry-run remediation script, or **SARIF v2.1.0**
-for GitHub Code Scanning.
+On Linux each vulnerable package is scored by how reachable and confined it really is:
+`R_eff = min(10, S_base × W_net × W_sand × W_kern)`. On every OS, results go to the
+terminal, JSON, drift baselines, a dry-run remediation script (bash, or PowerShell on
+Windows) or **SARIF v2.1.0** for GitHub Code Scanning.
 
 There is no AI and no heuristics: the same input always produces the same output.
 
 ---
 
 ## Supported platforms
+
+### Linux
 
 | Distribution | Packages read from | OSV ecosystem(s) queried | MAC audited | Automatic updates audited |
 |---|---|---|---|---|
@@ -55,21 +77,50 @@ check runs on every Linux distribution; only CVE scanning depends on OSV coverag
 CI scans real containers of Debian 12, Ubuntu 24.04, Rocky 9, AlmaLinux 9, RHEL UBI 9,
 openSUSE Leap 15.6, Alpine 3.21 and Fedora 41 on every push (`make distro-test`).
 
-### Windows and macOS
+### Windows
 
-The CLI installs and runs in cmd, PowerShell, Windows Terminal and macOS/Linux
-terminals. The host checks read Linux kernel and distribution state, so on Windows and
-macOS `deb-sec-audit scan` explains how to audit a Linux machine instead. It exits 0,
-and `--json` reports `"supported": false`.
+Windows 10, Windows 11 and Windows Server 2016 or later, in cmd, PowerShell or Windows
+Terminal.
 
-- **Linux server:** run `deb-sec-audit scan` on the server itself.
-- **WSL on Windows:** install the tool inside WSL, then run `wsl deb-sec-audit scan`.
-- **Anywhere:** compare snapshots collected from your servers with
-  `deb-sec-audit diff baseline.json current.json`.
+How the facts are collected:
 
-`diff`, `cache-stats`, `clear-cache`, `--help` and `--version` work on every OS. The OSV
-cache lives in the per-OS user cache directory: `~/.cache` on Linux,
-`~/Library/Caches` on macOS and `%LOCALAPPDATA%` on Windows.
+- One **read-only** Windows PowerShell 5.1 script (PowerShell 7 is used if 5.1 is
+  missing) gathers everything as one line of JSON. All controls are then evaluated in
+  Python, so the rules are unit-tested.
+- The script runs as plain text with `-Command`, never as an encoded command, so
+  process-creation logs show exactly what ran.
+- A scan takes about 10 seconds.
+- No administrator rights are needed. Without elevation, BitLocker status comes from
+  Explorer's `System.Volume.BitLockerProtection` property; an elevated terminal adds
+  `Get-BitLockerVolume` detail.
+- Sockets are reported with their owning process, and `svchost` sockets also with their
+  services (for example `svchost (RpcEptMapper,RpcSs)`). UDP endpoints in the dynamic
+  port range are left out so drift diffs stay quiet.
+
+OSV publishes no Windows advisories, so the package CVE scan does not apply. Patch level
+is audited by `win.updates.recent` (latest installed update within 45 days) and
+`win.updates.auto` (updates not disabled or paused).
+
+### macOS
+
+macOS 12 Monterey or later, on Intel or Apple silicon.
+
+- Only built-in read-only tools are used: `fdesetup`, `spctl`, `csrutil`,
+  `socketfilterfw`, `launchctl`, `sysadminctl`, `netstat`, `lsof` and `sw_vers`.
+- Preference plists are read too. Values set by configuration profiles
+  (`/Library/Managed Preferences`) take precedence over local ones.
+- When Remote Login is on, the OpenSSH controls run against `/etc/ssh/sshd_config`
+  exactly as on Linux.
+- No root is needed. Under `sudo`, socket owners of every user and `sshd -T` become
+  available.
+
+### Everywhere
+
+`diff`, `cache-stats`, `clear-cache`, `--help` and `--version` work on every OS, and
+snapshots from any OS can be diffed anywhere. The OSV cache lives in the per-OS user
+cache directory: `~/.cache` on Linux, `~/Library/Caches` on macOS and `%LOCALAPPDATA%`
+on Windows. On another OS, such as FreeBSD, `scan` prints a notice and exits 0, and
+`--json` reports `"supported": false`.
 
 ## Why this exists
 
@@ -78,10 +129,10 @@ cache lives in the per-OS user cache directory: `~/.cache` on Linux,
 | **Severity without context** | A HIGH CVE in a loopback-only, sandboxed daemon gets the same rating as one bound to `0.0.0.0` with no confinement. | It correlates CVEs with sockets, `systemd` sandboxing and kernel posture to produce a policy **tier** and a numeric **R_eff** score, with the full arithmetic in every finding. |
 | **Upstream vs distro versions** | Generic scanners compare upstream versions and flag backported fixes as vulnerable. | It queries OSV with the exact ecosystem and the **source** package and version, including RPM epochs. Every binary built from that source gets the advisories, de-duplicated per package. |
 | **Config precedence surprises** | Tools grep `sshd_config` and miss the cloud-init drop-in that re-enables password logins. | It follows OpenSSH **first-match-wins** across `Include`d files (or uses `sshd -T` when run as root) and reports the `file:line` that set each value. |
-| **One distro only** | Debian-only or RHEL-only scripts. | One CLI picks the package manager, MAC module, firewall and update mechanism from `/etc/os-release`. |
+| **One OS only** | Debian-only, RHEL-only or Windows-only scripts, each with its own output format. | One CLI picks the package manager, MAC module, firewall and update mechanism from `/etc/os-release`, and audits Windows and macOS natively. All three produce the same report, baseline, SARIF and remediation formats. |
 | **Point-in-time audits** | You run a report once, and then nobody notices when settings change. | It saves deterministic JSON baselines, and `diff` exits non-zero on drift (CI and cron friendly). |
 | **No CI integration** | Results stay in a terminal. | `--sarif-out` writes schema-valid SARIF v2.1.0 that GitHub Code Scanning can ingest. |
-| **Unsafe auto-fix** | Tools edit `/etc` in place during a scan. | A scan never changes the system. It writes a **dry-run-by-default** `remediate.sh` that backs files up first and validates `sshd -t` before reloading. |
+| **Unsafe auto-fix** | Tools edit `/etc` or the registry in place during a scan. | A scan never changes the system. It writes a **dry-run-by-default** `remediate.sh` or `remediate.ps1` that backs everything up first (and validates `sshd -t` before reloading). |
 | **Fragile in containers** | Tools crash when `systemctl`, `ss`, `sshd` or `/sys` is missing. | Every probe degrades to `SKIP` (or falls back, as `/proc/net` does for a missing `ss`); the score only counts controls that were evaluated. |
 
 ## Architecture
@@ -122,6 +173,17 @@ cache lives in the per-OS user cache directory: `~/.cache` on Linux,
     └───────────┘ └─────────────┘ └──────────┘ └──────────────┘ └─────────────────┘
 ```
 
+On Windows and macOS, a different fact source feeds the same report model:
+
+```
+ windows.py   one read-only PowerShell script ──► JSON facts ──► pure Python rules ─┐
+                                                                                    ├─► HardeningReport
+ macos.py     fdesetup · spctl · csrutil · socketfilterfw · launchctl ·             │   ├─ drift.py baselines
+              sysadminctl · netstat · lsof · preference plists ──► Python rules ────┘   ├─ remediate_windows.py (PowerShell)
+                                                                                        ├─ remediate.py (bash, macOS-aware)
+                                                                                        └─ sarif.py · JSON · tables
+```
+
 ## Installation
 
 Requires Python 3.11+ on Linux, Windows or macOS.
@@ -146,7 +208,9 @@ There are no AI or LLM libraries.
 > **Tip:** Run as root (`sudo -E .venv/bin/deb-sec-audit scan`) for complete results.
 > Without root, `sshd -T`, AppArmor profile lists, firewall status and socket owner
 > names may be unreadable. Those checks fall back (for example, static `sshd_config`
-> parsing) or report `SKIP`, never a false failure.
+> parsing) or report `SKIP`, never a false failure. On Windows, an elevated terminal
+> ("Run as administrator") adds BitLocker detail; on macOS, `sudo` adds every user's
+> socket owners and `sshd -T`.
 
 ## Usage
 
@@ -161,6 +225,14 @@ deb-sec-audit scan --sarif-out results.sarif     # SARIF v2.1.0 for GitHub Code 
 deb-sec-audit scan --fail-on-critical            # exit 2 if any CRITICAL effective risk
 deb-sec-audit scan --no-sshd-t                   # static sshd_config parsing only
 deb-sec-audit scan --save-baseline baseline.json --remediate-out remediate.sh
+```
+
+The same commands work in Windows cmd and PowerShell and on macOS. There, `scan` runs the
+native Windows or macOS controls, `--offline` and `--skip-cve` have nothing to change
+(there is no package CVE scan), and `--remediate-out` writes PowerShell on Windows.
+
+```powershell
+deb-sec-audit scan --save-baseline baseline.json --sarif-out results.sarif --remediate-out remediate.ps1
 ```
 
 Advanced options for labs, forensics and tests: `--proc-root PATH` (alternate `/proc`
@@ -187,8 +259,8 @@ echo $?   # 0 = clean, 1 = drift detected, 3 = invalid input
 
 `diff` reports:
 
-- changed kernel, SSH, MAC, update, mount and systemd controls (`regressed`,
-  `improved` or `changed`)
+- changed controls (`regressed`, `improved` or `changed`): kernel, SSH, MAC, update,
+  mount and systemd on Linux, and every Windows and macOS control
 - newly opened and closed listening ports
 - newly introduced and patched package advisories
 
@@ -258,7 +330,61 @@ The script is written with mode `0750` and does the following:
 - logs a warning and continues when a step cannot run (for example, no systemd in a
   container)
 
+#### Windows (`remediate.ps1`)
+
+```powershell
+deb-sec-audit scan --remediate-out remediate.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\remediate.ps1          # DRY-RUN
+powershell -NoProfile -ExecutionPolicy Bypass -File .\remediate.ps1 -Apply   # elevated PowerShell
+```
+
+The script is written in UTF-8 with BOM and CRLF line endings, so Windows PowerShell 5.1
+reads it correctly.
+
+- **Elevation:** `-Apply` is refused outside an elevated PowerShell.
+- **Backups first:** before any change it exports each registry key it touches
+  (`reg.exe export`), the firewall policy (`netsh advfirewall export`) and the local
+  security policy (`secedit /export`). They go to
+  `%ProgramData%\deb-sec-audit\backups\<timestamp>\`, readable by Administrators and
+  SYSTEM only.
+- **Automatic fixes:**
+  - turns the failing firewall profiles on and blocks inbound by default
+  - restarts Defender real-time protection and updates its signatures
+  - re-enables automatic updates
+  - removes SMBv1 (client and server)
+  - requires RDP NLA
+  - restores UAC and enables LSA protection (`RunAsPPL=2` on Windows 11 22H2+)
+  - turns WDigest plaintext credentials off
+  - disables Guest
+  - sets `net accounts /minpwlen:14 /lockoutthreshold:5`
+- **Manual review only:** BitLocker, Secure Boot, memory integrity, Tamper Protection,
+  installing updates, the built-in Administrator account and third-party antivirus.
+  These are listed with instructions, because changing them blindly can lock people out
+  or leave a machine unable to boot.
+- **Robustness:** a failing step logs a warning and the script continues. At the end it
+  says whether a restart is needed.
+
+#### macOS (`remediate.sh`)
+
+```bash
+deb-sec-audit scan --remediate-out remediate.sh
+./remediate.sh                 # DRY-RUN (bash 3.2 compatible, as shipped with macOS)
+sudo ./remediate.sh --apply
+```
+
+- **Automatic fixes** (plists are backed up first):
+  - Application Firewall and stealth mode (`socketfilterfw`)
+  - Gatekeeper (`spctl --global-enable`, or `--master-enable` on older releases)
+  - the failing Software Update settings (`defaults write`)
+  - Guest user off, automatic login and `/etc/kcpassword` removed
+  - the SSH settings when Remote Login is on, without GNU `sed -i`; launchd starts
+    `sshd` per connection, so no reload is needed
+- **Left to their configuration profile:** settings that a profile manages.
+- **Manual review only:** FileVault, SIP, screen lock and sharing services.
+
 ## Checks performed
+
+### Linux
 
 | Area | Controls |
 |------|----------|
@@ -272,8 +398,44 @@ The script is written with mode `0750` and does the following:
 | Network | `ss -tulnp`, or `/proc/net/{tcp,tcp6,udp,udp6}` with `/proc/<pid>/fd` owner lookup when `ss` is missing: protocol, bind address and port, owning process and PID, and public vs loopback exposure |
 | systemd | `NoNewPrivileges`, `ProtectSystem`, `ProtectHome`, `PrivateTmp` for active `ssh`/`sshd`, `nginx`, `apache2`/`httpd`, `postgresql`, `mysql`/`mysqld`/`mariadb`, `docker` and `redis-server`/`redis` units. Aliases are merged by unit `Id`, and each unit is classed `strict`, `partial` or `none`. |
 
+### Windows
+
+| Control | Passes when | Sev |
+|---------|-------------|-----|
+| `win.firewall.{domain,private,public}` | the profile is on (effective `ActiveStore` policy) and inbound is not allowed by default; fails if the `MpsSvc` service is stopped | HIGH |
+| `win.antivirus.realtime` | Microsoft Defender real-time protection is on, or another Security Center antivirus reports on | HIGH |
+| `win.antivirus.signatures` | Defender signatures ≤ 7 days old (or Security Center reports a third-party product up to date) | MEDIUM |
+| `win.defender.tamper-protection` | Tamper Protection is on (n/a when another antivirus is active) | MEDIUM |
+| `win.bitlocker.system` | the system drive is BitLocker / Device Encryption protected | HIGH |
+| `win.secureboot` | UEFI Secure Boot is on (legacy BIOS boot fails) | MEDIUM |
+| `win.memory-integrity` | HVCI is running (`Win32_DeviceGuard`) | MEDIUM |
+| `win.updates.auto` | no `NoAutoUpdate=1` / notify-only `AUOptions=2` policy, the Windows Update service is not disabled, and updates are not paused | HIGH |
+| `win.updates.recent` | the newest installed update (`Get-HotFix`) is ≤ 45 days old | HIGH |
+| `win.smb1.server` / `win.smb1.client` | SMBv1 is disabled or not installed | HIGH / MEDIUM |
+| `win.rdp.nla` | Remote Desktop is off, or Network Level Authentication is required (Group Policy values take precedence) | HIGH |
+| `win.uac.enabled` / `win.uac.admin-prompt` / `win.uac.secure-desktop` | `EnableLUA=1`, administrators are prompted (`ConsentPromptBehaviorAdmin≠0`), prompts use the secure desktop | HIGH / MEDIUM / LOW |
+| `win.lsa.protection` | `RunAsPPL` (or `RunAsPPLBoot`) is 1 or 2 | MEDIUM |
+| `win.credentials.wdigest` | `UseLogonCredential` is not 1 (no plaintext passwords in LSASS) | HIGH |
+| `win.accounts.guest` / `win.accounts.administrator` | the built-in Guest (RID 501) / Administrator (RID 500) is disabled | MEDIUM / LOW |
+| `win.password.min-length` | ≥ 14 characters (`net accounts`, parsed by position in non-English output) | MEDIUM |
+| `win.lockout.threshold` | 1–5 invalid attempts (MEDIUM when lockout is off entirely) | LOW |
+
+### macOS
+
+| Control | Passes when | Sev |
+|---------|-------------|-----|
+| `mac.filevault` | `fdesetup status` reports FileVault on | HIGH |
+| `mac.gatekeeper` | `spctl --status`: assessments enabled | HIGH |
+| `mac.sip` | `csrutil status`: enabled (a custom configuration fails) | HIGH |
+| `mac.firewall` / `mac.firewall.stealth` | Application Firewall on / stealth mode on | HIGH / MEDIUM |
+| `mac.updates.check` / `.download` / `.security` / `.macos` | `AutomaticCheckEnabled`, `AutomaticDownload`, `CriticalUpdateInstall` + `ConfigDataInstall`, `AutomaticallyInstallMacOSUpdates` are on (macOS defaults apply when unset) | MEDIUM / MEDIUM / HIGH / MEDIUM |
+| `mac.sharing.{remote-login,screen-sharing,file-sharing,remote-apple-events}` | the launchd service is disabled and its port (22, 5900, 445, 3031) is not listening | MEDIUM (LOW for Apple Events) |
+| `mac.accounts.guest` / `mac.accounts.autologin` | Guest user off / no `autoLoginUser` | MEDIUM / HIGH |
+| `mac.screenlock` | a password is required immediately or within 5 seconds (`sysadminctl -screenLock status`) | MEDIUM |
+| `ssh.*` | the six OpenSSH controls above, when Remote Login is on | as on Linux |
+
 Every control carries a severity (LOW to CRITICAL) and an `evidence` string saying where
-its value came from: a `file:line`, a command, or a compiled-in default.
+its value came from: a `file:line`, a command, a registry value or a compiled-in default.
 
 **Score** = passed ÷ (passed + failed) × 100. Skipped controls are excluded.
 
@@ -360,10 +522,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v0.3.0  ·  Linux host security auditor
+      A U D I T   v0.4.0
+      Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 0.3.0 ─────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 0.4.0 ─────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9                                                           │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 2 skipped)  Kernel CIS: 57%            │
@@ -395,6 +558,43 @@ findings within and across tiers.
 │ LOW      │ 2.7   │ 8.0  │ redis 7.2.4-1.el9    │ loopback │ strict  │ Downgraded to LOW...  │
 └──────────┴───────┴──────┴──────────────────────┴──────────┴─────────┴───────────────────────┘
 Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
+```
+
+The same scan on Windows (excerpt):
+
+```text
+╭──────────────────────── deb-sec-audit 0.4.0 ────────────────────────╮
+│ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605) │
+│ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)    │
+╰─────────────────────────────────────────────────────────────────────╯
+                                                  Hardening controls
+┏━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━┓
+┃ Status ┃ Control                        ┃ Sev  ┃ Expected             ┃ Actual              ┃ Evidence             ┃
+┡━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━┩
+│ FAIL   │ win.bitlocker.system           │ HIGH │ protection on        │ not protected (no   │ Explorer             │
+│        │                                │      │                      │ BitLocker or Device │ System.Volume.BitLoc │
+│        │                                │      │                      │ Encryption on this  │ kerProtection=0      │
+│        │                                │      │                      │ volume)             │                      │
+│ FAIL   │ win.password.min-length        │ MED  │ >= 14                │ 0 characters        │ net accounts (local  │
+│        │                                │      │                      │                     │ account policy)      │
+│ FAIL   │ win.rdp.nla                    │ HIGH │ RDP off, or NLA      │ Remote Desktop on   │ UserAuthentication=0 │
+│        │                                │      │ required             │ without Network     │                      │
+│        │                                │      │                      │ Level               │                      │
+│        │                                │      │                      │ Authentication      │                      │
+│ PASS   │ win.defender.tamper-protection │ MED  │ on                   │ on                  │ Get-MpComputerStatus │
+│ PASS   │ win.lsa.protection             │ MED  │ RunAsPPL=1 or 2      │ on (RunAsPPL=2)     │ registry RunAsPPL    │
+│ ...    │                                │      │                      │                     │                      │
+└────────┴────────────────────────────────┴──────┴──────────────────────┴─────────────────────┴──────────────────────┘
+                         Listening sockets
+┏━━━━━━━┳━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━┓
+┃ Proto ┃ Address    ┃ Port ┃ Process                      ┃ Exposure ┃
+┡━━━━━━━╇━━━━━━━━━━━━╇━━━━━━╇━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━╇━━━━━━━━━━┩
+│ tcp   │ 0.0.0.0    │ 135  │ svchost (RpcEptMapper,RpcSs) │ public   │
+│ tcp   │ ::         │ 445  │ System                       │ public   │
+│ tcp   │ 127.0.0.1  │ 8080 │ devserver                    │ loopback │
+│ udp   │ 192.0.2.10 │ 137  │ System                       │ public   │
+└───────┴────────────┴──────┴──────────────────────────────┴──────────┘
+- Package CVE scanning covers Linux distributions (OSV has no Windows OS advisories); the patch level is checked by win.updates.*
 ```
 
 ## Testing on real distributions
@@ -445,7 +645,7 @@ publishes ports.
 
 | Command | Code | Meaning |
 |---------|------|---------|
-| `scan` | 0 | completed (on Windows/macOS: platform notice shown) |
+| `scan` | 0 | completed (on an OS other than Linux, Windows or macOS: platform notice shown) |
 | `scan --fail-on-critical` | 2 | at least one CRITICAL effective risk |
 | `diff` | 0 / 1 / 3 | clean / drift detected / unreadable or invalid snapshot |
 
@@ -463,15 +663,28 @@ The tests use only synthetic fixtures:
   `os-release` files for every supported distro
 - `ss`, `/proc/net`, `systemctl`, `sshd -T`, `apt-config`, `rpm` and `firewall-cmd`
   output
+- Windows fact sets in the collector's JSON shape (including PowerShell's unrolled
+  one-element arrays and localized `net accounts` output)
+- macOS `fdesetup`, `spctl`, `csrutil`, `socketfilterfw`, `launchctl` (both formats),
+  `sysadminctl`, BSD `netstat` and `lsof -F` output, plus binary and XML plists
 - mocked OSV HTTP transports and temporary SQLite caches
 - the lab fixtures themselves
 
-They run on Linux, macOS and Windows; POSIX-only tests are skipped elsewhere. CI also:
+The suite runs on Linux, macOS and Windows; platform-specific tests are skipped
+elsewhere. Where PowerShell or bash is available:
 
-- runs the suite on Windows and macOS and smoke-tests the CLI in cmd and PowerShell
-- validates the SARIF output against the official OASIS SARIF 2.1.0 schema
-- scans the real distro containers
-- runs the Docker lab
+- the generated `remediate.ps1` is parsed by PowerShell's own parser and dry-run
+- the generated macOS `remediate.sh` passes `bash -n` and is dry-run
+
+CI also:
+
+- runs the suite on Windows and macOS runners, including a **live audit** of the runner
+- checks the native report and validates its SARIF against the official OASIS SARIF
+  2.1.0 schema
+- **applies the remediation on the throwaway runner**, then re-scans: every fix that
+  takes effect at once must now pass, and no control may regress
+- smoke-tests the CLI in cmd and PowerShell
+- scans the real distro containers and runs the Docker lab
 
 ## Limitations
 
@@ -488,6 +701,16 @@ They run on Linux, macOS and Windows; POSIX-only tests are skipped elsewhere. CI
   `libssl3`) are rated as local/IPC, not by every daemon that links them.
 - **APT fallback:** APT configuration is parsed statically when `apt-config` is
   unavailable, and `#include` and `#clear` directives are not evaluated in that case.
+- **Windows and macOS:**
+  - The controls are a curated, high-value subset of the CIS benchmarks, not the full
+    benchmark.
+  - There is no OS CVE scan, because OSV has no Windows or macOS advisories; patch age
+    and update settings are checked instead.
+  - Domain Group Policy overrides local fixes made by `remediate.ps1`.
+  - The Security Center `productState` decoding used for third-party antivirus is
+    undocumented (though stable for years).
+  - macOS sharing services are detected through launchd overrides and their listening
+    ports.
 
 ## License
 

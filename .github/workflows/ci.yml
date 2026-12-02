@@ -77,13 +77,20 @@ jobs:
           deb-sec-audit scan --offline --json > offline.json
           deb-sec-audit cache-stats
 
-  cross-platform:
-    name: ${{ matrix.os }} / Python 3.12 (CLI runs everywhere)
+  native:
+    name: ${{ matrix.os }} / Python 3.12 (native host checks)
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            remediation: remediate.ps1
+          - os: macos-latest
+            remediation: remediate.sh
+    defaults:
+      run:
+        shell: bash  # Git Bash on Windows: every failing command fails the step
     steps:
       - uses: actions/checkout@v7
 
@@ -95,18 +102,55 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" jsonschema
 
-      - name: Unit tests (pytest -v)
+      - name: Unit tests (pytest -v, including a live audit of this runner)
         run: python -m pytest -v
 
-      - name: Smoke test (default shell)
+      - name: Native scan, baseline, drift, SARIF and remediation script
         run: |
           deb-sec-audit --version
           deb-sec-audit scan
-          deb-sec-audit scan --json
+          deb-sec-audit scan --json --save-baseline baseline.json --sarif-out results.sarif \
+            --remediate-out ${{ matrix.remediation }} > before.json
+          deb-sec-audit diff baseline.json baseline.json
           deb-sec-audit diff examples/vuln-lab/baseline.json examples/vuln-lab/baseline.json
           deb-sec-audit cache-stats
+
+      - name: Check the report; validate SARIF against the OASIS SARIF 2.1.0 schema
+        run: |
+          curl -fsSL https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json -o sarif-schema.json
+          python .github/scripts/check_native_report.py report before.json results.sarif sarif-schema.json
+
+      - name: Remediation script - parse and dry-run (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $errors = $null; $tokens = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\remediate.ps1", [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { $errors | ForEach-Object { $_.Message }; exit 1 }
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\remediate.ps1
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Remediation script - bash 3.2 syntax, mode and dry-run (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          /bin/bash -n remediate.sh
+          test "$(stat -f %Lp remediate.sh)" = "750"
+          /bin/bash ./remediate.sh
+
+      - name: Apply the remediation on this throwaway runner (elevated)
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            powershell -NoProfile -ExecutionPolicy Bypass -File ./remediate.ps1 -Apply
+          else
+            sudo /bin/bash ./remediate.sh --apply
+          fi
+
+      - name: Re-scan - immediate fixes must pass and nothing may regress
+        run: |
+          deb-sec-audit scan --json > after.json
+          python .github/scripts/check_native_report.py compare before.json after.json
 
       - name: Smoke test (Windows cmd)
         if: runner.os == 'Windows'
@@ -114,17 +158,16 @@ jobs:
         run: |
           deb-sec-audit --version || exit /b 1
           deb-sec-audit scan > NUL || exit /b 1
-          deb-sec-audit scan --sarif-out results.sarif || exit /b 1
-          deb-sec-audit diff examples\vuln-lab\baseline.json examples\vuln-lab\baseline.json || exit /b 1
+          deb-sec-audit scan --sarif-out cmd.sarif || exit /b 1
 
       - name: Smoke test (Windows PowerShell)
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          deb-sec-audit --version; if ($LASTEXITCODE -ne 0) { exit 1 }
           deb-sec-audit scan | Out-Null; if ($LASTEXITCODE -ne 0) { exit 1 }
           $report = deb-sec-audit scan --json | ConvertFrom-Json
-          if ($report.supported -ne $false) { exit 1 }
+          if (-not $report.host.platform.supported) { exit 1 }
+          if ($report.hardening.checks.Count -lt 16) { exit 1 }
 
   distros:
     name: Real distro (${{ matrix.distro }})

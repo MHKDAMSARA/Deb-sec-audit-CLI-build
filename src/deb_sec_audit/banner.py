@@ -33,7 +33,7 @@ GRADIENT: tuple[str, ...] = (
     "slate_blue1",
     "medium_purple1",
 )
-TAGLINE = "Linux host security auditor"
+TAGLINE = "Linux · Windows · macOS security auditor"
 
 
 def logo_lines(word: str = "DEB SEC") -> list[str]:
@@ -57,7 +57,8 @@ def render_banner(width: int) -> Text:
     if _wide(width):
         for line, colour in zip(logo_lines(), GRADIENT, strict=True):
             text.append(f" {line}\n", style=f"bold {colour}")
-        text.append(f"      A U D I T   v{__version__}  ·  {TAGLINE}\n", style="bold white")
+        text.append(f"      A U D I T   v{__version__}\n", style="bold white")
+        text.append(f"      {TAGLINE}\n", style="white")
         text.append("      by ", style="dim")
     else:
         text.append(f"━━ deb-sec-audit v{__version__} ━━\n", style="bold cyan")

@@ -1,8 +1,10 @@
 """Command-line interface for deb-sec-audit (typer + rich).
 
-Runs on Linux, Windows and macOS (cmd, PowerShell and POSIX terminals). Host
-checks are Linux-only; elsewhere ``scan`` explains how to audit a Linux host or
-WSL, while ``diff`` and the cache commands work everywhere.
+Runs on Linux, Windows and macOS (cmd, PowerShell, Windows Terminal and POSIX
+terminals). ``scan`` runs the native checks for the host it is on: Linux hardening
+plus distro-aware CVE scanning, the Windows controls (collected with PowerShell)
+or the macOS controls. ``diff``, SARIF, baselines and remediation scripts work the
+same everywhere.
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ import json
 import platform as pyplatform
 import socket
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -48,9 +51,11 @@ from deb_sec_audit.hardening import (
     HardeningReport,
     run_hardening_audit,
 )
+from deb_sec_audit.macos import run_macos_audit
 from deb_sec_audit.platforms import Platform, current_system, detect_platform
 from deb_sec_audit.remediate import write_script
 from deb_sec_audit.sarif import build_sarif, write_sarif
+from deb_sec_audit.windows import run_windows_audit
 
 EXIT_OK = 0
 EXIT_DRIFT = 1
@@ -62,9 +67,9 @@ AUTHOR_LINE = f"by {__author__} <{__email__}>"
 
 app = typer.Typer(
     name="deb-sec-audit",
-    help="Deterministic Linux hardening audit, distro-aware CVE scanning, risk correlation "
-    "and configuration drift detection (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, "
-    "openSUSE, Alpine and more).",
+    help="Deterministic host security audit for Linux, Windows and macOS: CIS-style "
+    "hardening checks, distro-aware CVE scanning (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, "
+    "SUSE, openSUSE, Alpine and more), risk correlation and configuration drift detection.",
     epilog=f"Made {AUTHOR_LINE}",
     no_args_is_help=False,
     add_completion=False,
@@ -75,6 +80,18 @@ out = Console(highlight=False)
 err = Console(stderr=True, highlight=False)
 
 STATUS_STYLE = {PASS: "green", FAIL: "bold red", SKIP: "dim"}
+SEVERITY_LABEL = {"CRITICAL": "CRIT", "HIGH": "HIGH", "MEDIUM": "MED", "LOW": "LOW"}
+#: What the progress spinner says while each platform's checks run.
+AUDIT_STATUS = {
+    "linux": "Auditing kernel, SSH, firewall, SUID, MAC, patching, mounts, sockets, systemd...",
+    "windows": "Auditing Windows firewall, Defender, BitLocker, updates, SMB, RDP, UAC, "
+    "accounts, sockets (PowerShell)...",
+    "darwin": "Auditing macOS FileVault, Gatekeeper, SIP, firewall, updates, sharing, "
+    "accounts, sockets...",
+}
+SYSTEM_LABEL = {"linux": "Linux", "windows": "Windows", "darwin": "macOS"}
+#: Control-id prefix of the OS update checks that stand in for CVE scanning.
+UPDATE_CONTROLS = {"windows": "win.updates.*", "darwin": "mac.updates.*"}
 RISK_STYLE = {
     "CRITICAL": "bold white on red",
     "HIGH": "bold red",
@@ -178,7 +195,8 @@ def scan(
         typer.Option(
             "--remediate-out",
             metavar="PATH",
-            help="Write a dry-run-by-default remediation shell script.",
+            help="Write a dry-run-by-default remediation script (bash on Linux/macOS, "
+            "PowerShell on Windows).",
             dir_okay=False,
         ),
     ] = None,
@@ -245,11 +263,20 @@ def scan(
         raise typer.Exit(EXIT_OK)
 
     status_console = err if as_json else out
-    with status_console.status(
-        "Auditing kernel, SSH, firewall, SUID, MAC, patching, mounts, sockets, systemd..."
-    ):
-        hardening = run_hardening_audit(
-            proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t, family=host.family
+    with status_console.status(AUDIT_STATUS[host.system]):
+        if host.system == "windows":
+            hardening = run_windows_audit()
+        elif host.system == "darwin":
+            hardening = run_macos_audit(use_sshd_t=sshd_t)
+        else:
+            hardening = run_hardening_audit(
+                proc_root=proc_root, sys_root=sys_root, use_sshd_t=sshd_t, family=host.family
+            )
+    if hardening.os_name:
+        host = replace(
+            host,
+            pretty_name=hardening.os_name,
+            version_id=hardening.os_version or host.version_id,
         )
 
     ecosystem = host.ecosystem
@@ -258,6 +285,12 @@ def scan(
 
     if skip_cve:
         notes.append("CVE scan skipped (--skip-cve)")
+    elif host.system in UPDATE_CONTROLS:
+        notes.append(
+            f"Package CVE scanning covers Linux distributions (OSV has no "
+            f"{SYSTEM_LABEL[host.system]} OS advisories); the patch level is checked by "
+            f"{UPDATE_CONTROLS[host.system]}"
+        )
     elif not host.ecosystems:
         name = host.pretty_name or host.distro_id or "this distribution"
         notes.append(f"OSV publishes no vulnerability data for {name}: CVE scan skipped")
@@ -300,8 +333,15 @@ def scan(
         save_snapshot(snapshot, save_baseline)
         notes.append(f"Baseline saved to {save_baseline}")
     if remediate_out:
-        write_script(hardening.checks, remediate_out, hardening.unexpected_suid)
-        notes.append(f"Remediation script written to {remediate_out} (dry-run by default)")
+        write_script(hardening.checks, remediate_out, hardening.unexpected_suid, system=host.system)
+        if host.system == "windows":
+            hint = "" if remediate_out.suffix.lower() == ".ps1" else "; save it as .ps1 to run it"
+            notes.append(
+                f"PowerShell remediation script written to {remediate_out} (dry-run by "
+                f"default; -Apply from an elevated PowerShell{hint})"
+            )
+        else:
+            notes.append(f"Remediation script written to {remediate_out} (dry-run by default)")
     if sarif_out:
         sarif = build_sarif(
             hardening,
@@ -311,7 +351,7 @@ def scan(
             ecosystem=ecosystem,
             notes=[*hardening.notes, *(cve.errors if cve else []), *notes],
             package_manager=host.package_manager,
-            distro=host.distro_id or None,
+            distro=host.distro_id or host.family or None,
         )
         write_sarif(sarif, sarif_out)
         notes.append(
@@ -324,7 +364,7 @@ def scan(
             "version": __version__,
             "host": {
                 "hostname": hostname,
-                "os": os_info.get("PRETTY_NAME"),
+                "os": host.pretty_name or os_info.get("PRETTY_NAME"),
                 "ecosystem": ecosystem,
                 "platform": host.to_dict(),
             },
@@ -344,18 +384,14 @@ def scan(
 def _unsupported_platform(
     host: Platform, hostname: str, *, as_json: bool, sarif_out: Path | None
 ) -> None:
-    """Explain how to audit a Linux host from Windows/macOS; emit empty JSON/SARIF."""
-    system_name = {"windows": "Windows", "darwin": "macOS"}.get(host.system, host.system)
+    """Explain which systems are supported; emit empty JSON/SARIF for automation."""
     detail = pyplatform.platform(terse=True)
     notes = [
-        f"Host security checks run on Linux; this computer runs {system_name} ({detail}).",
-        "To audit a Linux server, install deb-sec-audit there and run 'deb-sec-audit scan'.",
+        f"Host security checks run on Linux, Windows and macOS; this computer runs "
+        f"{host.system} ({detail}).",
+        "To audit a supported server, install deb-sec-audit there and run 'deb-sec-audit scan'.",
+        "Commands that work here: diff, cache-stats, clear-cache, --help, --version.",
     ]
-    if host.system == "windows":
-        notes.append(
-            "To audit WSL on this PC, install it inside WSL and run: wsl deb-sec-audit scan"
-        )
-    notes.append("Commands that work here: diff, cache-stats, clear-cache, --help, --version.")
     if sarif_out:
         empty = build_sarif(HardeningReport(), None, correlate([], [], None), hostname=hostname)
         empty["runs"][0]["invocations"][0]["toolExecutionNotifications"] = [
@@ -391,18 +427,25 @@ def _render_scan(
     score_style = (
         "dim" if score is None else ("green" if score >= 80 else "yellow" if score >= 60 else "red")
     )
-    kernel = hardening.category_pass_ratio("kernel")
-    kernel_txt = "n/a" if kernel is None else f"{kernel:.0%}"
-    ecosystems = ", ".join(host.ecosystems) or "none (CVE data unavailable)"
-    summary = (
-        f"[bold]Host:[/] {escape(hostname)}    "
-        f"[bold]OS:[/] {escape(host.pretty_name or 'unknown')}    "
-        f"[bold]Family:[/] {host.family} ({host.package_manager})\n"
-        f"[bold]OSV ecosystem:[/] {escape(ecosystems)}\n"
-        f"[bold]CIS hardening score:[/] [{score_style}]{score_txt}[/]  "
-        f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)  "
-        f"[bold]Kernel CIS:[/] {kernel_txt} (W_kern {kernel_weight(kernel):.3f})"
-    )
+    counts = f"({hardening.passed} pass / {hardening.failed} fail / {hardening.skipped} skipped)"
+    if host.system == "linux":
+        kernel = hardening.category_pass_ratio("kernel")
+        kernel_txt = "n/a" if kernel is None else f"{kernel:.0%}"
+        ecosystems = ", ".join(host.ecosystems) or "none (CVE data unavailable)"
+        summary = (
+            f"[bold]Host:[/] {escape(hostname)}    "
+            f"[bold]OS:[/] {escape(host.pretty_name or 'unknown')}    "
+            f"[bold]Family:[/] {host.family} ({host.package_manager})\n"
+            f"[bold]OSV ecosystem:[/] {escape(ecosystems)}\n"
+            f"[bold]CIS hardening score:[/] [{score_style}]{score_txt}[/]  {counts}  "
+            f"[bold]Kernel CIS:[/] {kernel_txt} (W_kern {kernel_weight(kernel):.3f})"
+        )
+    else:
+        summary = (
+            f"[bold]Host:[/] {escape(hostname)}    "
+            f"[bold]OS:[/] {escape(host.pretty_name or SYSTEM_LABEL[host.system])}\n"
+            f"[bold]CIS-style hardening score:[/] [{score_style}]{score_txt}[/]  {counts}"
+        )
     if cve is not None:
         sev = cve.severity_counts()
         resolved = cve.resolution_counts
@@ -419,9 +462,9 @@ def _render_scan(
     out.print(Panel(summary, title=f"deb-sec-audit {__version__}", expand=False))
 
     checks = Table(title="Hardening controls", show_lines=False)
-    checks.add_column("Status")
-    checks.add_column("Control", overflow="fold")
-    checks.add_column("Sev")
+    checks.add_column("Status", no_wrap=True)
+    checks.add_column("Control", no_wrap=True)  # ids stay whole; text columns wrap instead
+    checks.add_column("Sev", no_wrap=True)
     checks.add_column("Expected", overflow="fold")
     checks.add_column("Actual", overflow="fold")
     checks.add_column("Evidence", style="dim", overflow="fold")
@@ -432,7 +475,7 @@ def _render_scan(
         checks.add_row(
             f"[{style}]{c.status}[/]",
             escape(c.control_id),
-            c.severity[:4],
+            SEVERITY_LABEL.get(c.severity, c.severity[:4]),
             escape(c.expected),
             "-" if c.actual is None else escape(c.actual),
             escape(c.evidence) or "-",

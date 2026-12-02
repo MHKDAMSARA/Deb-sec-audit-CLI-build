@@ -30,7 +30,9 @@ def run_command(args: Sequence[str], timeout: float = 20.0) -> CommandResult | N
     """Run ``args`` without a shell, forcing the C locale for stable, parseable output.
 
     Returns ``None`` if the executable does not exist, cannot be launched or times out,
-    so callers can degrade gracefully in minimal containers and CI runners.
+    so callers can degrade gracefully in minimal containers and CI runners. Bytes that
+    do not decode in the locale encoding (localized Windows tools print in the OEM code
+    page) are replaced rather than raising.
     """
     if not args:
         return None
@@ -43,6 +45,7 @@ def run_command(args: Sequence[str], timeout: float = 20.0) -> CommandResult | N
             [executable, *args[1:]],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             check=False,
             env=env,

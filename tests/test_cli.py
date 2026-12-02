@@ -10,6 +10,8 @@ import pytest
 from rich.console import Console
 from typer.testing import CliRunner
 
+import test_macos
+import test_windows
 from deb_sec_audit import __author__, __email__, __version__
 from deb_sec_audit import cli as cli_module
 from deb_sec_audit.banner import banner_enabled, logo_lines, print_banner, render_banner
@@ -75,23 +77,115 @@ def test_bare_command_prints_help_without_banner_when_piped() -> None:
     assert logo_lines()[0] not in result.output  # CliRunner output is not a terminal
 
 
-@pytest.mark.parametrize("system", ["windows", "darwin"])
-def test_scan_on_non_linux_explains_and_exits_zero(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, system: str
+def test_scan_on_windows_runs_native_controls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(cli_module, "current_system", lambda: system)
+    report = test_windows.failing_report()
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    monkeypatch.setattr(cli_module, "run_windows_audit", lambda: report)
+    runner = CliRunner()
+
+    text = runner.invoke(app, ["scan"], env={"COLUMNS": "200"})
+    assert text.exit_code == 0, text.output
+    assert "Windows 11 Pro 24H2" in text.output
+    assert "win.firewall.public" in text.output
+    assert "Kernel CIS" not in text.output
+
+    sarif = tmp_path / "out.sarif"
+    baseline = tmp_path / "base.json"
+    script = tmp_path / "fix.ps1"
+    args = ["scan", "--json", "--sarif-out", str(sarif), "--save-baseline", str(baseline)]
+    result = runner.invoke(app, [*args, "--remediate-out", str(script)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    platform = payload["host"]["platform"]
+    assert platform["supported"] is True and platform["family"] == "windows"
+    assert platform["version_id"] == "10.0.26100.2605"
+    assert payload["host"]["os"] == "Windows 11 Pro 24H2 (build 26100.2605)"
+    assert payload["cve"] is None
+    assert any("win.updates.*" in note for note in payload["notes"])
+    assert any("PowerShell remediation script" in note for note in payload["notes"])
+
+    doc = json.loads(sarif.read_text(encoding="utf-8"))
+    assert_valid_sarif(doc)
+    uris = {
+        r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+        for r in doc["runs"][0]["results"]
+    }
+    assert "HKLM/SYSTEM/CurrentControlSet/Control/Lsa" in uris
+    assert doc["runs"][0]["properties"]["distro"] == "windows"
+
+    snapshot = json.loads(baseline.read_text(encoding="utf-8"))
+    assert snapshot["host"]["family"] == "windows"
+    assert "win.uac.enabled" in snapshot["controls"]
+    assert script.read_bytes().startswith(b"\xef\xbb\xbf#Requires -Version 5.1")
+
+
+def test_windows_remediation_note_suggests_ps1_extension(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    monkeypatch.setattr(cli_module, "run_windows_audit", test_windows.failing_report)
+    result = CliRunner().invoke(
+        app, ["scan", "--json", "--remediate-out", str(tmp_path / "remediate.sh")]
+    )
+    assert result.exit_code == 0, result.output
+    assert any("save it as .ps1" in note for note in json.loads(result.output)["notes"])
+
+
+def test_scan_on_macos_runs_native_controls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = test_macos.hardened_root(tmp_path / "root")
+    calls: list[bool] = []
+
+    def fake_audit(*, use_sshd_t: bool = True) -> object:
+        calls.append(use_sshd_t)
+        return test_macos.audit(root, is_root=False)
+
+    monkeypatch.setattr(cli_module, "current_system", lambda: "darwin")
+    monkeypatch.setattr(cli_module, "run_macos_audit", fake_audit)
+    sarif = tmp_path / "out.sarif"
+    script = tmp_path / "remediate.sh"
+    result = CliRunner().invoke(
+        app,
+        [
+            "scan",
+            "--json",
+            "--no-sshd-t",
+            "--sarif-out",
+            str(sarif),
+            "--remediate-out",
+            str(script),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert calls == [False]
+    payload = json.loads(result.output)
+    assert payload["host"]["platform"]["family"] == "macos"
+    assert payload["host"]["os"] == "macOS 15.3.2 (24D81)"
+    assert payload["hardening"]["score"] == 100.0
+    assert any("mac.updates.*" in note for note in payload["notes"])
+    assert any("Not running as root" in note for note in payload["hardening"]["notes"])
+    assert_valid_sarif(json.loads(sarif.read_text(encoding="utf-8")))
+    assert script.read_text(encoding="utf-8").startswith("#!/usr/bin/env bash")
+
+
+def test_scan_on_unsupported_os_explains_and_exits_zero(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "freebsd14")
     runner = CliRunner()
     text = runner.invoke(app, ["scan"])
     assert text.exit_code == 0, text.output
-    assert "Host security checks run on Linux" in text.output
-    assert ("inside WSL" in text.output) == (system == "windows")  # panel text may wrap
+    assert "Host security checks run on Linux, Windows and macOS" in " ".join(text.output.split())
 
     sarif = tmp_path / "out.sarif"
     as_json = runner.invoke(app, ["scan", "--json", "--sarif-out", str(sarif)])
     assert as_json.exit_code == 0
     payload = json.loads(as_json.output)
     assert payload["supported"] is False
-    assert payload["host"]["platform"]["system"] == system
+    assert payload["host"]["platform"]["system"] == "freebsd14"
     doc = json.loads(sarif.read_text(encoding="utf-8"))
     assert_valid_sarif(doc)
     assert doc["runs"][0]["results"] == []
@@ -136,9 +230,18 @@ def test_no_osv_data_distro_skips_cve_with_note(
     os_release.write_text('ID=fedora\nVERSION_ID=41\nPRETTY_NAME="Fedora Linux 41"\n')
     result = CliRunner().invoke(
         app,
-        ["scan", "--no-sshd-t", "--json", "--os-release", str(os_release),
-         "--proc-root", str(tmp_path / "p"), "--sys-root", str(tmp_path / "s")],
-    )  # fmt: skip
+        [
+            "scan",
+            "--no-sshd-t",
+            "--json",
+            "--os-release",
+            str(os_release),
+            "--proc-root",
+            str(tmp_path / "p"),
+            "--sys-root",
+            str(tmp_path / "s"),
+        ],
+    )
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["cve"] is None

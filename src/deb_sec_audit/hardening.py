@@ -158,6 +158,8 @@ class HardeningReport:
     notes: list[str] = field(default_factory=list)
     systemd_available: bool = False
     sockets_available: bool = False
+    os_name: str = ""
+    os_version: str = ""
 
     @property
     def passed(self) -> int:
@@ -196,6 +198,8 @@ class HardeningReport:
             "notes": list(self.notes),
             "systemd_available": self.systemd_available,
             "sockets_available": self.sockets_available,
+            "os_name": self.os_name,
+            "os_version": self.os_version,
         }
 
 
@@ -206,6 +210,48 @@ def compute_score(checks: Iterable[CheckResult]) -> float | None:
         return None
     passed = sum(1 for c in evaluated if c.status == PASS)
     return round(100.0 * passed / len(evaluated), 1)
+
+
+@dataclass(frozen=True)
+class ControlSpec:
+    """Static metadata of a control; :meth:`result` pairs it with an observation.
+
+    Used by the Windows and macOS auditors, whose controls are evaluated from
+    collected facts rather than from Linux files.
+    """
+
+    control_id: str
+    category: str
+    title: str
+    expected: str
+    severity: str = "MEDIUM"
+    location: str = ""
+    remediation: str = ""
+
+    def result(
+        self,
+        status: str,
+        actual: str | None,
+        evidence: str = "",
+        *,
+        severity: str | None = None,
+        location: str | None = None,
+    ) -> CheckResult:
+        return CheckResult(
+            control_id=self.control_id,
+            category=self.category,
+            title=self.title,
+            expected=self.expected,
+            actual=actual,
+            status=status,
+            remediation=self.remediation,
+            severity=severity or self.severity,
+            evidence=evidence,
+            location=self.location if location is None else location,
+        )
+
+    def skip(self, reason: str) -> CheckResult:
+        return self.result(SKIP, None, reason)
 
 
 def _posix(path: Path) -> str:
