@@ -341,7 +341,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\remediate.ps1 -Apply   # e
 The script is written in UTF-8 with BOM and CRLF line endings, so Windows PowerShell 5.1
 reads it correctly.
 
-- **Elevation:** `-Apply` is refused outside an elevated PowerShell.
+- **Elevation:** `-Apply` is refused outside an elevated PowerShell, and on any OS other
+  than Windows. The dry-run also works in PowerShell 7 on Linux or macOS, so the script
+  can be reviewed there.
 - **Backups first:** before any change it exports each registry key it touches
   (`reg.exe export`), the firewall policy (`netsh advfirewall export`) and the local
   security policy (`secedit /export`). They go to
@@ -673,7 +675,8 @@ The tests use only synthetic fixtures:
 The suite runs on Linux, macOS and Windows; platform-specific tests are skipped
 elsewhere. Where PowerShell or bash is available:
 
-- the generated `remediate.ps1` is parsed by PowerShell's own parser and dry-run
+- the generated `remediate.ps1` is parsed by PowerShell's own parser and dry-run;
+  outside Windows, `-Apply` must be refused
 - the generated macOS `remediate.sh` passes `bash -n` and is dry-run
 
 CI also:
@@ -682,9 +685,12 @@ CI also:
 - checks the native report and validates its SARIF against the official OASIS SARIF
   2.1.0 schema
 - **applies the remediation on the throwaway runner**, then re-scans: every fix that
-  takes effect at once must now pass, and no control may regress
+  takes effect at once must now pass (unless the script left it for manual review), and
+  no control may regress
 - smoke-tests the CLI in cmd and PowerShell
 - scans the real distro containers and runs the Docker lab
+- publishes failing tests and each live audit's results as annotations on the run, which
+  anyone can read (downloading job logs needs admin rights on the repository)
 
 ## Limitations
 

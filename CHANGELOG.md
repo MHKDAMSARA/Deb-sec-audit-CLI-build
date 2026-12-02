@@ -39,7 +39,8 @@ All notable changes to this project are documented here. The format follows
   - the `ssh.*` controls whenever Remote Login is on
   - sockets from BSD `netstat`, with owners from `lsof -F`
 - **`remediate.ps1` for Windows.** It is dry-run by default, and `-Apply` requires an
-  elevated PowerShell.
+  elevated PowerShell on Windows. The dry-run also works in PowerShell 7 on Linux and
+  macOS, for review.
   - Before any change it saves the registry keys (`reg export`), the firewall policy
     (`netsh advfirewall export`) and the security policy (`secedit /export`) to a
     `%ProgramData%` backup folder readable only by Administrators and SYSTEM.
@@ -59,7 +60,9 @@ All notable changes to this project are documented here. The format follows
 - **CI** runs a live audit on the Windows and macOS runners and validates the report
   and SARIF. It also checks the generated script (PowerShell parser or `bash -n`, then
   a dry-run). Finally it **applies the remediation on the throwaway runner and
-  re-scans**: every fix that takes effect at once must pass, and nothing may regress.
+  re-scans**: every fix that takes effect at once must pass (unless the script left it
+  for manual review), and nothing may regress. Failing tests and the live audit results
+  are published as annotations, which anyone can read.
 
 ### Changed
 

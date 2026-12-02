@@ -36,7 +36,14 @@ jobs:
         run: make PYTHON=python lint
 
       - name: Unit tests (make test -> pytest -v)
+        id: tests
+        env:
+          PYTEST_ADDOPTS: --junitxml=pytest-report.xml
         run: make PYTHON=python test
+
+      - name: Annotate failing tests (annotations are public; job logs need admin rights)
+        if: failure() && steps.tests.outcome == 'failure'
+        run: python .github/scripts/annotate_junit.py pytest-report.xml
 
       - name: Smoke test - hardening scan
         run: |
@@ -105,7 +112,12 @@ jobs:
           pip install -e ".[dev]" jsonschema
 
       - name: Unit tests (pytest -v, including a live audit of this runner)
-        run: python -m pytest -v
+        id: tests
+        run: python -m pytest -v --junitxml=pytest-report.xml
+
+      - name: Annotate failing tests (annotations are public; job logs need admin rights)
+        if: failure() && steps.tests.outcome == 'failure'
+        run: python .github/scripts/annotate_junit.py pytest-report.xml
 
       - name: Native scan, baseline, drift, SARIF and remediation script
         run: |
@@ -150,7 +162,7 @@ jobs:
       - name: Re-scan - immediate fixes must pass and nothing may regress
         run: |
           deb-sec-audit scan --json > after.json
-          python .github/scripts/check_native_report.py compare before.json after.json
+          python .github/scripts/check_native_report.py compare before.json after.json ${{ matrix.remediation }}
 
       - name: Smoke test (Windows cmd)
         if: runner.os == 'Windows'

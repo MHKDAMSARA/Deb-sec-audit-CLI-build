@@ -335,7 +335,7 @@ def _prepend_portable(settings: Sequence[str]) -> list[str]:
     return [
         '        if [[ "${APPLY}" -eq 1 ]]; then',
         '            tmp="$(mktemp /etc/ssh/sshd_config.deb-sec-audit.XXXXXX)"',
-        f"            {{ printf '%s\n' {quoted}; cat /etc/ssh/sshd_config; }} > \"${{tmp}}\"",
+        f"            {{ printf '%s\\n' {quoted}; cat /etc/ssh/sshd_config; }} > \"${{tmp}}\"",
         '            cat "${tmp}" > /etc/ssh/sshd_config',
         '            rm -f "${tmp}"',
         '            log "prepended settings to /etc/ssh/sshd_config"',

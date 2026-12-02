@@ -814,5 +814,16 @@ def test_powershell_script_parses_and_dry_runs(tmp_path: Path) -> None:
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert "DRY-RUN mode" in dry.stdout
     assert "dry-run: net accounts /minpwlen:14" in dry.stdout
+    assert "dry-run: back up HKEY_LOCAL_MACHINE" in dry.stdout
     assert "manual: [win.bitlocker.system]" in dry.stdout
     assert "done (dry-run)" in dry.stdout
+    if sys.platform != "win32":  # never -Apply on Windows: CI runners are elevated
+        refused = subprocess.run(
+            [_POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script), "-Apply"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert refused.returncode == 1, refused.stdout + refused.stderr
+        assert "-Apply only works on Windows" in refused.stdout

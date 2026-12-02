@@ -3,7 +3,8 @@
 The generated ``remediate.ps1`` (Windows PowerShell 5.1 or PowerShell 7):
 
 * only prints what it would do unless it is run with ``-Apply``;
-* refuses to apply changes outside an elevated (Run as administrator) PowerShell;
+* refuses to apply changes outside an elevated (Run as administrator) PowerShell on
+  Windows (the dry-run also works in PowerShell 7 on Linux or macOS, for review);
 * saves everything it changes under ``%ProgramData%\\deb-sec-audit\\backups\\<timestamp>\\``
   first, readable by Administrators and SYSTEM only:
   * registry keys (``reg.exe export``)
@@ -44,8 +45,11 @@ param([switch]$Apply)
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# The dry-run also works in PowerShell 7 on Linux or macOS, for review; -Apply needs Windows.
+$OnWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$ProgramData = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }
 $Timestamp = Get-Date -Format 'yyyyMMddTHHmmss'
-$BackupDir = Join-Path $env:ProgramData ('deb-sec-audit\backups\' + $Timestamp)
+$BackupDir = $ProgramData + '\deb-sec-audit\backups\' + $Timestamp
 $script:Warnings = 0
 $script:RestartNeeded = $false
 
@@ -70,7 +74,7 @@ function Invoke-Native([string]$FilePath, [string[]]$Arguments) {
 }
 
 function Backup-RegistryKey([string]$Key) {
-    $file = Join-Path $BackupDir (($Key -replace '[\\/:*?<>| ]', '_') + '.reg')
+    $file = $BackupDir + '\' + ($Key -replace '[\\/:*?<>| ]', '_') + '.reg'
     Invoke-Step ('back up ' + $Key) {
         if (Test-Path -LiteralPath ('Registry::' + $Key)) {
             Invoke-Native 'reg.exe' @('export', $Key, $file, '/y')
@@ -89,6 +93,10 @@ function Set-RegistryDword([string]$Key, [string]$Name, [int]$Value, [switch]$Re
 }
 
 if ($Apply) {
+    if (-not $OnWindows) {
+        Write-Log 'ERROR: -Apply only works on Windows, on the computer this script was made for'
+        exit 1
+    }
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
