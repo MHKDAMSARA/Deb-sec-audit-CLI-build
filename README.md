@@ -67,13 +67,24 @@ These are not just unit tests: each row is a real machine with live Microsoft, A
 OSV and CISA data. Full results, and what has **not** been tested on real hardware yet,
 are in [docs/REAL_WORLD_TESTING.md](docs/REAL_WORLD_TESTING.md).
 
+**It is not only for servers.** Version 0.6.0 was recorded command by command on a
+personal laptop:
+- in Windows PowerShell: the scan, a policy, the HTML report, drift detection and the
+  daily-scan installer;
+- in Ubuntu on WSL 2: 544 packages with live data, and the daily job installed in
+  systemd, run as root and removed.
+
+Every command and its full output are in **[docs/evidence](docs/evidence/README.md)**,
+along with the daily job installed for real on GitHub's Windows, macOS and Ubuntu
+runners. Those runs found five bugs, all fixed before the release.
+
 | Machine | What the scan found | Fix script |
 |---|---|---|
-| Windows 11 26H2 laptop (not elevated) | 23 controls; patched to the November 2026 update; with the build set back to an older one, 598 open CVEs with SMB and RPC exposure ranked CRITICAL | dry-run OK, `-Apply` refused without admin |
+| Windows 11 26H2 laptop (PowerShell, not elevated) | 23 controls, 87.0%, and 95.5% with its policy (BitLocker waived); up to date; a test port caused drift, which was detected; with the build set back to an older one, 598 open CVEs, with SMB and RPC exposure ranked CRITICAL | dry-run OK, `-Apply` refused without admin |
+| Ubuntu 26.04 on WSL 2, same laptop | 544 packages, 585 CVEs, 1 exploited in the wild (CRITICAL); offline re-scan identical; daily systemd job run as root | `bash -n` and dry-run OK |
 | Windows Server 2025 (GitHub runner) | 10 failing controls; up to date | 5 controls fixed by `-Apply`, nothing regressed |
 | macOS 26.7.2, Apple silicon (GitHub runner) | 14 failing controls; 26.7.3 missing: 8 CVEs, 1 exploited | 10 controls fixed with `sudo` (bash 3.2) |
 | macOS 15.7.9, Intel (GitHub runner) | 4 releases missing: 392 CVEs, 2 exploited | 10 controls fixed with `sudo` |
-| Ubuntu 26.04 (WSL 2) | 544 packages, 585 unique CVEs from OSV | dry-run OK |
 | Debian, Ubuntu, Rocky, AlmaLinux, RHEL, openSUSE, Alpine, Fedora | live scans in their official containers on every push | – |
 
 ---
@@ -387,6 +398,13 @@ email, works in light and dark mode, and prints cleanly to PDF. It is rendered f
 the same data as `--json`. Every value from the scanned computer or an advisory feed is
 escaped, and only `http(s)` links are made clickable.
 
+<p align="center">
+  <img src="docs/evidence/img/wsl-html-report.png" width="80%" alt="HTML report of a real laptop's Ubuntu (WSL): score 80.0%, 196 vulnerable packages, one CVE exploited in the wild ranked CRITICAL, failed and waived controls with their fixes">
+</p>
+
+The report above is from a real laptop's Ubuntu on WSL; see
+[docs/evidence](docs/evidence/README.md).
+
 ### Scheduled scans
 
 `monitor` is the scheduled form of `scan`. Each run keeps history, compares with the
@@ -667,6 +685,12 @@ monthly release:
    cumulative update.
 3. Cumulative updates contain every earlier fix, so the walk stops at the first month in
    which every CVE is fixed. It goes back at most 24 months.
+
+A Windows version is reported as **no longer supported** when Microsoft has published a
+month's Windows updates and none of them is for that version. Early in each month the
+month's release already exists but has no Windows updates until Patch Tuesday, so such a
+month does not count. The scan knows the updates are out once Windows Server is listed,
+because every Patch Tuesday updates it.
 
 Missing CVEs are grouped by component, taken from the CVE title (`Windows SMB Server
 Remote Code Execution Vulnerability` → `Windows SMB Server`). That is what the

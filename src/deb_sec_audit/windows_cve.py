@@ -52,8 +52,15 @@ RELEASES_FEED = "msrc-releases"
 PRODUCT_FEED = "msrc-product"
 ROWS_FEED = "msrc-rows"
 DETAIL_FEED = "msrc-cve"
+WINDOWS_FEED = "msrc-windows-out"
 PRODUCT_TTL = 30 * 24 * 60 * 60
 DETAIL_TTL = 7 * 24 * 60 * 60
+#: Releases searched for a product's spelling. MSRC opens a month's release with its
+#: first CVE (often Azure or open source), days before Patch Tuesday: skip past those.
+RESOLVE_RELEASES = 6
+#: Every Patch Tuesday updates Windows Server, which is supported for a decade; its
+#: presence tells a month whose Windows updates are out from one that only opened.
+SERVER_PROBE = "Windows Server 20"
 
 FIXED, MISSING, UNKNOWN = "fixed", "missing", "unknown"
 
@@ -230,6 +237,11 @@ class MSRCClient:
         flt = f"releaseNumber eq '{_odata(release)}' and product eq '{_odata(product)}'"
         return bool(self._pages(_url("affectedProduct", filter=flt, top="1"), max_pages=1))
 
+    def has_windows_updates(self, release: str) -> bool:
+        """Whether Windows updates are out in ``release`` yet (one-row probe)."""
+        flt = f"releaseNumber eq '{_odata(release)}' and contains(product,'{SERVER_PROBE}')"
+        return bool(self._pages(_url("affectedProduct", filter=flt, top="1"), max_pages=1))
+
     def affected_containing(self, release: str, tokens: Sequence[str]) -> list[dict]:
         """Rows whose product name contains every token (case-sensitive service side)."""
         parts = [f"releaseNumber eq '{_odata(release)}'"]
@@ -361,7 +373,7 @@ def _resolve_product(ctx: _Context, candidate: str, releases: list[dict[str, str
         if cached is not None:
             return str(cached[0]["name"])
         raise _Unavailable(f"the MSRC product name for {candidate} is not cached (offline mode)")
-    for release in releases[:3]:
+    for release in releases[:RESOLVE_RELEASES]:
         try:
             if msrc.has_product(release["id"], candidate):
                 names = [candidate]
@@ -402,6 +414,39 @@ def _rows(ctx: _Context, product: str, release: dict[str, str]) -> list[dict[str
     rows = [r for r in rows if r["cve"]]
     ctx.cache.put_feed(ROWS_FEED, key, {"current": release["current"], "rows": rows})
     return rows
+
+
+def _windows_out(ctx: _Context, release: dict[str, str]) -> bool | None:
+    """Whether ``release`` has Windows updates yet (cached per revision; None: unknown)."""
+    cached = ctx.cache.get_feed(WINDOWS_FEED, release["id"])
+    if cached is not None and cached[0].get("current") == release["current"]:
+        return bool(cached[0]["out"])
+    msrc = ctx.online()
+    if msrc is not None:
+        try:
+            out = msrc.has_windows_updates(release["id"])
+        except (httpx.HTTPError, ValueError, AttributeError) as exc:
+            ctx.result.errors.append(f"MSRC {release['id']} Windows update probe failed ({exc})")
+        else:
+            entry = {"current": release["current"], "out": out}
+            ctx.cache.put_feed(WINDOWS_FEED, release["id"], entry)
+            return out
+    return None if cached is None else bool(cached[0]["out"])
+
+
+def _still_supported(ctx: _Context, newer: list[dict[str, str]]) -> tuple[bool | None, str | None]:
+    """Is the product still updated? ``newer``: releases after its newest one.
+
+    A newer release counts against it only once that month's Windows updates are out:
+    early in a month MSRC's release exists but holds no Windows updates yet.
+    """
+    unknown = False
+    for release in newer:
+        out = _windows_out(ctx, release)
+        if out:
+            return False, release["id"]
+        unknown = unknown or out is None
+    return (None if unknown else True), None
 
 
 def _details(ctx: _Context, cves: list[str]) -> dict[str, dict[str, str]]:
@@ -523,6 +568,7 @@ def _walk(
     missing: dict[str, dict[str, Any]] = {}
     fixed_later: set[str] = set()
     newest: dict[str, str] | None = None
+    dropped_in: str | None = None
     for index, release in enumerate(releases[:max_months]):
         rows = _rows(ctx, product, release)
         patch.checked_releases.append(release["id"])
@@ -532,7 +578,7 @@ def _walk(
             break  # the product did not exist before this release
         if newest is None:
             newest = release
-            patch.supported = index == 0
+            patch.supported, dropped_in = _still_supported(ctx, releases[:index])
             latest = _latest_update(rows)
             if latest is not None:
                 patch.latest, patch.latest_update = _build_text(latest[0]), f"KB{latest[1]}"
@@ -558,7 +604,7 @@ def _walk(
     patch.latest_release = newest["id"] if newest else None
     if patch.supported is False:
         result.notes.append(
-            f"MSRC published no update for {product} in {releases[0]['id']}: "
+            f"MSRC published Windows updates in {dropped_in} but none for {product}: "
             "this Windows release may be out of support"
         )
 

@@ -43,6 +43,7 @@ h2{font-size:19px;margin:30px 0 10px;padding-bottom:6px;border-bottom:1px solid 
 overflow-x:auto}
 table{border-collapse:collapse;width:100%;font-size:14px}
 th,td{text-align:left;vertical-align:top;padding:8px 12px;border-bottom:1px solid var(--line)}
+td.wrap{overflow-wrap:anywhere;min-width:14em}
 th{color:var(--muted);font-weight:600;font-size:13px;white-space:nowrap}
 tr:last-child td{border-bottom:none}
 code,.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px}
@@ -248,8 +249,8 @@ def _controls_table(checks: list[dict[str, Any]], *, remediation: bool) -> str:
             f"<code>{_e(c['control_id'])}</code></td><td>{_badge(c['severity'])}</td>"
             f"<td>{_e(c['expected'])}</td>"
             f"<td>{_e(c['actual'] if c['actual'] is not None else '-')}</td>"
-            f"<td class='muted'>{_e(c.get('evidence'))}</td>"
-            + (f"<td>{_e(c.get('remediation'))}</td>" if remediation else "")
+            f"<td class='muted wrap'>{_e(c.get('evidence'))}</td>"
+            + (f"<td class='wrap'>{_e(c.get('remediation'))}</td>" if remediation else "")
             + "</tr>"
         )
     return f"<div class='box'><table>{head}{''.join(rows)}</table></div>"
@@ -338,7 +339,9 @@ def _waivers(report: dict[str, Any]) -> str:
         for item in items:
             state = _badge("expired", "FAIL") if kind == "expired" else _badge("WAIVED")
             rows.append(
-                f"<tr><td>{state}</td><td><code>{_e(item['id'])}</code></td>"
+                f"<tr><td>{state}</td><td><code>{_e(item['id'])}</code>"
+                + (f" in <code>{_e(item['advisory'])}</code>" if item.get("advisory") else "")
+                + "</td>"
                 f"<td>{_e(item.get('reason'))}</td><td class='mono'>{_e(item.get('expires'))}</td>"
                 f"<td>{_e(item.get('owner') or '-')}</td></tr>"
             )

@@ -206,6 +206,31 @@ def test_waived_cves_leave_the_risk_ranking_until_they_expire() -> None:
     assert [e["id"] for e in expired.expired] == ["CVE-2026-0001"]
 
 
+def test_waiving_one_cve_keeps_the_other_cves_of_a_notice() -> None:
+    # Found on WSL Ubuntu 26.04: waiving one CVE hid a USN that lists nine.
+    policy = parse_policy(POLICY)  # waives CVE-2026-0001 (expires 2026-12-10)
+    usn = Vulnerability("USN-9001-1", "MEDIUM", ("CVE-2026-0001", "CVE-2026-0003", "CVE-2026-0004"))
+    cve = CVEScanResult(
+        ecosystem="Ubuntu:24.04:LTS",
+        findings=[PackageFinding("binutils", "2.45", "binutils", "2.45", (usn,))],
+    )
+    outcome = apply_policy(policy, HardeningReport(), cve, today=TODAY)
+    (left,) = cve.findings[0].vulnerabilities
+    assert left.id == "USN-9001-1" and left.cves == ("CVE-2026-0003", "CVE-2026-0004")
+    assert cve.unique_cves == 2
+    (entry,) = outcome.waived_advisories
+    assert entry["id"] == "CVE-2026-0001" and entry["advisory"] == "USN-9001-1"
+    assert "CVE-2026-0001" not in outcome.unused
+
+    later = CVEScanResult(
+        ecosystem="Ubuntu:24.04:LTS",
+        findings=[PackageFinding("binutils", "2.45", "binutils", "2.45", (usn,))],
+    )
+    expired = apply_policy(policy, HardeningReport(), later, today=date(2026, 12, 11))
+    assert later.findings[0].vulnerabilities == (usn,)  # expired: all three count again
+    assert [(e["id"], e["advisory"]) for e in expired.expired] == [("CVE-2026-0001", "USN-9001-1")]
+
+
 def test_policy_outcome_serialises() -> None:
     policy = parse_policy(POLICY, path="org.toml")
     data = apply_policy(policy, report_with(control("win.bitlocker.system")), None, today=TODAY)

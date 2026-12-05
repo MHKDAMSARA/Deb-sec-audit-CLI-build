@@ -23,6 +23,7 @@ def absolutize(text: str, repo: str, ref: str) -> str:
     blob = f"https://github.com/{repo}/blob/{ref}/"
     raw = f"https://raw.githubusercontent.com/{repo}/{ref}/"
     text = text.replace(POSTER_SVG, f'src="{raw}{POSTER_PNG}"')
+    text = re.sub(rf'src="{_RELATIVE}([^"]+)"', lambda m: f'src="{raw}{m.group(1)}"', text)
     text = re.sub(rf"\]\({_RELATIVE}([^)\s]+)\)", lambda m: f"]({blob}{m.group(1)})", text)
     return re.sub(rf'href="{_RELATIVE}([^"]+)"', lambda m: f'href="{blob}{m.group(1)}"', text)
 

@@ -4,9 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [0.6.0] - 2026-12-02
+## [0.6.0] - 2026-12-05
 
 ### Added
+
+- **Real-world evidence** in [`docs/evidence/`](docs/evidence/README.md): recorded
+  sessions on a personal laptop, Windows 11 in PowerShell and Ubuntu 26.04 on WSL 2.
+  Each step has its full output, exit code and time. The WSL session includes the daily
+  job installed in systemd, run as root and removed. The CI logs of the daily job on
+  the Windows, macOS and Ubuntu runners are kept there as well.
 
 - **Organisation policy file** (`scan --policy FILE`, or `DEB_SEC_AUDIT_POLICY`; TOML;
   `deb-sec-audit init-policy` writes a commented template).
@@ -61,6 +67,29 @@ All notable changes to this project are documented here. The format follows
 - `hardening.Limits` carries the configurable thresholds through every evaluator and
   the remediation generators; the defaults are unchanged.
 - The score, the kernel pass ratio and the summary counts leave `WAIVED` controls out.
+
+### Fixed
+
+These five bugs were found by the real-world runs.
+
+- **Windows support status:** in the first days of every month, every Windows version
+  was reported as "no longer supported".
+  - Microsoft opens each month's release in its Security Update Guide with the month's
+    first CVEs, often Azure or open-source ones, days before Patch Tuesday.
+  - A newer release now counts against a Windows version only once its Windows updates
+    are out, which the scan checks by Windows Server being listed in it. The result is
+    cached per release revision.
+  - The search for the product's name now looks through 6 releases instead of 3.
+- **Exploited CVEs on Linux:** the Linux (OSV) scan now flags CVEs on the CISA KEV list
+  as exploited in the wild, so they are ranked CRITICAL as documented. Until now only
+  the Windows and macOS scans used the list. The Linux summary shows the count.
+- **CVE waivers:** a waiver for one CVE no longer hides the other CVEs of an advisory
+  that lists several, such as an Ubuntu USN. Only the waived CVE is removed, and the
+  waiver entry names its advisory.
+- **Duplicate CVE:** the "known exploited" note names each CVE once, even when two
+  advisories of one package list it.
+- **HTML report layout:** long evidence and fix text now wraps instead of running past
+  the edge of the table.
 
 ## [0.5.1] - 2026-12-02
 

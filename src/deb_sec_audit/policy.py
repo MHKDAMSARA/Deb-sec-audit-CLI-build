@@ -37,7 +37,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
-from deb_sec_audit.cve_scanner import CVEScanResult, PackageFinding
+from deb_sec_audit.cve_scanner import CVEScanResult, PackageFinding, Vulnerability
 from deb_sec_audit.hardening import FAIL, SKIP, WAIVED, HardeningReport, Limits
 
 #: A waiver expiring within this many days is flagged in the report.
@@ -290,20 +290,9 @@ def apply_policy(
         for finding in cve.findings:
             kept = []
             for vuln in finding.vulnerabilities:
-                ids = (vuln.id, *vuln.cves)
-                waiver = next((w for w in policy.waivers if any(w.matches(i) for i in ids)), None)
-                if waiver is None:
-                    kept.append(vuln)
-                    continue
-                used.add(waiver.target)
-                entry = {"id": vuln.id, "package": finding.package, **_waiver_fields(waiver)}
-                if waiver.active(today):
-                    outcome.waived_advisories.append(entry)
-                    _flag_expiring(outcome, entry, waiver, today)
-                else:
-                    if not any(e["id"] == vuln.id for e in outcome.expired):
-                        outcome.expired.append(entry)
-                    kept.append(vuln)
+                left = _waive_advisory(policy, outcome, used, finding.package, vuln, today)
+                if left is not None:
+                    kept.append(left)
             if kept:
                 findings.append(replace(finding, vulnerabilities=tuple(kept)))
         cve.findings = findings
@@ -312,6 +301,57 @@ def apply_policy(
         {*policy.disabled, *(w.target for w in policy.waivers)} - used, key=str.lower
     )
     return outcome
+
+
+def _waive_advisory(
+    policy: Policy,
+    outcome: PolicyOutcome,
+    used: set[str],
+    package: str,
+    vuln: Vulnerability,
+    today: date,
+) -> Vulnerability | None:
+    """Apply the waivers to one advisory; ``None`` when nothing of it is left.
+
+    A waiver names an advisory (all of it) or a CVE. A notice such as an Ubuntu USN
+    lists many CVEs: waiving one of them removes only that CVE, so the others stay.
+    """
+
+    def waiver_for(identifier: str) -> Waiver | None:
+        return next((w for w in policy.waivers if w.matches(identifier)), None)
+
+    def record(entries: list[dict[str, Any]], waived_id: str, waiver: Waiver) -> None:
+        entry = {"id": waived_id, "package": package, **_waiver_fields(waiver)}
+        if waived_id != vuln.id:
+            entry["advisory"] = vuln.id
+        if entries is outcome.expired:
+            if not any(e["id"] == waived_id for e in entries):
+                entries.append(entry)
+            return
+        entries.append(entry)
+        _flag_expiring(outcome, entry, waiver, today)
+
+    whole = waiver_for(vuln.id)
+    per_cve = {c: w for c in vuln.cves if (w := waiver_for(c)) is not None}
+    used.update(w.target for w in (whole, *per_cve.values()) if w is not None)
+    if whole is not None and whole.active(today):
+        record(outcome.waived_advisories, vuln.id, whole)
+        return None
+    if whole is not None:
+        record(outcome.expired, vuln.id, whole)
+    waived = {c: w for c, w in per_cve.items() if w.active(today)}
+    for c, w in per_cve.items():
+        if c not in waived:
+            record(outcome.expired, c, w)
+    if not waived:
+        return vuln
+    remaining = tuple(c for c in vuln.cves if c not in waived)
+    if not remaining:  # every CVE it lists is waived, so the advisory is too
+        record(outcome.waived_advisories, vuln.id, next(iter(waived.values())))
+        return None
+    for c, w in waived.items():
+        record(outcome.waived_advisories, c, w)
+    return replace(vuln, cves=remaining)
 
 
 def _waiver_fields(waiver: Waiver) -> dict[str, Any]:

@@ -38,6 +38,7 @@ from deb_sec_audit.os_advisories import (
     FeedClient,
     cve_record_url,
     details_from_record,
+    flag_known_exploited,
     impact_statement,
     load_kev,
 )
@@ -288,6 +289,7 @@ class FakeAdvisories:
             },
         ]
         self.kev = ["CVE-2026-0302", "CVE-2026-1004"]
+        self.rows = list(MSRC_ROWS)
         self.calls: list[str] = []
 
     def transport(self) -> httpx.MockTransport:
@@ -333,7 +335,7 @@ class FakeAdvisories:
         tokens = re.findall(r"contains\(product,'([^']+)'\)", flt)
         rows = [
             r
-            for r in MSRC_ROWS
+            for r in self.rows
             if (release is None or r["releaseNumber"] == release.group(1))
             and (product is None or r["product"] == product.group(1))  # case-sensitive
             and all(t in r["product"] for t in tokens)
@@ -589,6 +591,49 @@ def test_product_spelling_is_resolved_case_insensitively(tmp_path: Path) -> None
     assert fake.count("contains(product") == 1  # the spelling is cached
 
 
+def test_month_opened_before_patch_tuesday_is_not_end_of_support(tmp_path: Path) -> None:
+    # Seen live on 5 December 2026: MSRC's December release existed with Azure and
+    # open-source CVEs only, days before Patch Tuesday (8 December).
+    clock = Clock()
+    fake = FakeAdvisories()
+    fake.releases.insert(
+        0,
+        {
+            "ID": "2026-Dec",
+            "InitialReleaseDate": "2026-12-02T00:00:00Z",
+            "CurrentReleaseDate": "2026-12-05T01:30:00Z",
+        },
+    )
+    fake.rows.append(msrc_row("CVE-2026-0501", "2026-Dec", product="Azure Portal"))
+    with LocalOSVCache(tmp_path / "c.db", clock=clock) as cache:
+        early = scan_windows(host(3050), cache, client=fake.client())
+        patch = early.os_patch
+        assert patch is not None and patch.up_to_date and patch.supported is True
+        assert patch.checked_releases == ["2026-Dec", "2026-Nov"]
+        assert patch.latest_release == "2026-Nov"
+        assert not any("out of support" in note for note in early.notes)
+        offline = scan_windows(host(3050), cache, offline=True)  # the probe is cached
+        assert offline.os_patch is not None and offline.os_patch.supported is True
+
+        # Patch Tuesday: Windows updates are out, but none for this Windows release.
+        fake.rows.append(
+            msrc_row(
+                "CVE-2026-0502",
+                "2026-Dec",
+                product="Windows Server 2025",
+                kbs=(("5000500", "10.0.26100.4000", LCU),),
+            )
+        )
+        fake.releases[0]["CurrentReleaseDate"] = "2026-12-08T18:00:00Z"
+        clock.now += 2 * 24 * 3600  # release list expired
+        later = scan_windows(host(3050), cache, client=fake.client())
+    assert later.os_patch is not None and later.os_patch.supported is False
+    assert any(
+        note.startswith(f"MSRC published Windows updates in 2026-Dec but none for {W11}")
+        for note in later.notes
+    )
+
+
 def test_unknown_product_is_reported_not_raised(tmp_path: Path) -> None:
     target = WindowsHost("Windows Server 2016", (10, 0, 14393, 1))
     with LocalOSVCache(tmp_path / "c.db") as cache:
@@ -654,6 +699,37 @@ def test_kev_is_cached_and_survives_a_failed_refresh(tmp_path: Path) -> None:
         assert cache.stats()["feeds"] == [{"feed": "kev", "entries": 1}]
         assert cache.clear() >= 1
         assert cache.stats()["feeds"] == []
+
+
+def test_linux_advisories_listed_in_kev_are_exploited_and_critical(tmp_path: Path) -> None:
+    # Found on WSL Ubuntu 26.04: an OSV advisory for a CVE in CISA KEV was rated HIGH.
+    def linux_result() -> CVEScanResult:
+        listed = Vulnerability(
+            id="UBUNTU-CVE-2026-1004", severity="HIGH", cves=("CVE-2026-1004",), score=8.0
+        )
+        notice = Vulnerability(id="USN-9100-1", severity="HIGH", cves=("CVE-2026-1004",))
+        other = Vulnerability(id="CVE-2026-1005", severity="MEDIUM", cves=("CVE-2026-1005",))
+        finding = PackageFinding("libfoo1", "1.0-1", "foo", "1.0-1", (listed, notice, other))
+        return CVEScanResult(ecosystem="Ubuntu:24.04:LTS", findings=[finding])
+
+    with LocalOSVCache(tmp_path / "c.db") as cache:
+        offline = linux_result()
+        flag_known_exploited(offline, cache, offline=True)  # nothing cached yet
+        assert offline.exploited_cves == [] and "KEV catalog not cached" in offline.notes[0]
+
+        result = linux_result()
+        flag_known_exploited(result, cache, offline=False, client=FakeAdvisories().client())
+        again = linux_result()
+        flag_known_exploited(again, cache, offline=True)  # now from the cache
+    assert result.notes == [] and result.exploited_cves == ["CVE-2026-1004"]
+    assert again.exploited_cves == ["CVE-2026-1004"]
+    listed, notice, other = result.findings[0].vulnerabilities
+    assert listed.exploited and notice.exploited and not other.exploited
+    assert listed.severity == "HIGH"
+    risk = correlate(result.findings, [], None).risks[0]
+    assert risk.effective_risk == "CRITICAL"
+    # Two advisories name the CVE: the note names it once.
+    assert "Known exploited in the wild (CVE-2026-1004; CISA KEV" in risk.context_note
 
 
 # --------------------------------------------------------------------------------------

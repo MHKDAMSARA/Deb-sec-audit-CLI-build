@@ -1,6 +1,7 @@
 """Advisory feeds shared by the Windows and macOS CVE scans.
 
-* **CISA Known Exploited Vulnerabilities (KEV)**: CVEs exploited in the wild.
+* **CISA Known Exploited Vulnerabilities (KEV)**: CVEs exploited in the wild (also
+  applied to Linux OSV results).
 * **CVE records** from the CVE Program's ``cvelistV5`` repository: CVSS scores and a
   one-line impact statement. Apple publishes no CVSS, but CISA's ADP adds a CVSS v3.1
   score to most Apple CVE records.
@@ -14,14 +15,14 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
 
 from deb_sec_audit import __version__
 from deb_sec_audit._utils import tls_context
-from deb_sec_audit.cve_scanner import LocalOSVCache
+from deb_sec_audit.cve_scanner import CVEScanResult, LocalOSVCache, PackageFinding
 
 KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 CVE_RECORDS_URL = "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves"
@@ -110,6 +111,42 @@ def load_kev(
         return frozenset(), f"CISA KEV catalog unavailable ({exc})"
     cache.put_feed(KEV_FEED, "catalog", {"version": data.get("catalogVersion"), "ids": ids})
     return frozenset(ids), None
+
+
+def flag_known_exploited(
+    result: CVEScanResult,
+    cache: LocalOSVCache,
+    *,
+    offline: bool,
+    client: FeedClient | None = None,
+) -> None:
+    """Mark the Linux (OSV) advisories whose CVEs are in CISA KEV as exploited.
+
+    OSV records carry no such flag (the Windows and macOS scans set it themselves);
+    the correlator then rates every such package CRITICAL.
+    """
+    if not result.findings:
+        return
+    http = None if offline else (client or FeedClient())
+    try:
+        kev, note = load_kev(cache, http, offline=offline)
+    finally:
+        if client is None and http is not None:
+            http.close()
+    if note:
+        result.notes.append(note)
+    if kev:
+        result.findings = [_flag_finding(f, kev) for f in result.findings]
+
+
+def _flag_finding(finding: PackageFinding, kev: frozenset[str]) -> PackageFinding:
+    vulns = tuple(
+        replace(v, exploited=True)
+        if not v.exploited and any(c in kev for c in (v.id, *v.cves))
+        else v
+        for v in finding.vulnerabilities
+    )
+    return replace(finding, vulnerabilities=vulns)
 
 
 # --------------------------------------------------------------------------------------

@@ -488,7 +488,7 @@ def correlate(
         effective, note = rate(
             finding.max_severity, exposure, sandboxed, unknown_sandbox=unknown_sandbox
         )
-        exploited = sorted(c for v in finding.vulnerabilities if v.exploited for c in v.cves)
+        exploited = sorted({c for v in finding.vulnerabilities if v.exploited for c in v.cves})
         if exploited:
             shown = ", ".join(exploited[:3]) + (
                 f" +{len(exploited) - 3}" if len(exploited) > 3 else ""

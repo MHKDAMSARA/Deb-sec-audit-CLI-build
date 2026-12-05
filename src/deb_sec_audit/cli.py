@@ -59,6 +59,7 @@ from deb_sec_audit.html_report import render_html, write_html
 from deb_sec_audit.macos import run_macos_audit
 from deb_sec_audit.macos_cve import mac_host, scan_macos
 from deb_sec_audit.monitor import DEFAULT_KEEP, log_to_os, record_run
+from deb_sec_audit.os_advisories import flag_known_exploited
 from deb_sec_audit.platforms import Platform, current_system, detect_platform
 from deb_sec_audit.policy import (
     TEMPLATE,
@@ -433,6 +434,7 @@ def _run_scan(
                 try:
                     with LocalOSVCache(cache_db) as cache:
                         cve = scan_packages(packages, host.ecosystems, cache, offline=offline)
+                        flag_known_exploited(cve, cache, offline=offline)
                 except Exception as exc:  # degrade gracefully: never abort the audit
                     notes.append(f"CVE scan failed: {exc}")
             if cve is not None and cve.uncached:
@@ -670,7 +672,9 @@ def _render_scan(outcome: ScanOutcome) -> None:
             f"[bold]Advisories:[/] {cve.vulnerability_count} "
             f"(C:{sev['CRITICAL']} H:{sev['HIGH']} M:{sev['MEDIUM']} L:{sev['LOW']} "
             f"?:{sev['UNKNOWN']})  [bold]Unique CVEs:[/] {cve.unique_cves}  "
-            f"[bold]Cache:[/] {cve.cache_hits} hit / {cve.cache_misses} miss"
+            "[bold]Exploited in the wild:[/] "
+            + (f"[bold red]{len(cve.exploited_cves)}[/]" if cve.exploited_cves else "0")
+            + f"  [bold]Cache:[/] {cve.cache_hits} hit / {cve.cache_misses} miss"
         )
     if outcome.policy is not None:
         summary += "\n" + _policy_summary(outcome.policy)
