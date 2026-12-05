@@ -42,6 +42,7 @@ def lab_report() -> HardeningReport:
         unattended_bin=LAB_DIR / "not-installed",
         suid_dirs=[],
         runner=FakeRunner({}),
+        root=LAB_DIR,
     )
 
 

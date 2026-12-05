@@ -351,7 +351,8 @@ password_min_length = 12        # Windows win.password.min-length (default 14)
 lockout_threshold_max = 10      # Windows win.lockout.threshold (default 5)
 patch_max_age_days = 30         # Windows win.updates.recent (default 45)
 signature_max_age_days = 7      # Windows win.antivirus.signatures
-screen_lock_max_delay = 5       # macOS mac.screenlock, seconds
+screen_lock_max_delay = 5       # macOS and Linux mac.screenlock, desktop.screenlock, seconds
+screen_idle_max_seconds = 900   # Linux desktop.screenlock: lock after this much idle time
 ssh_max_auth_tries = 4          # Linux and macOS ssh.MaxAuthTries
 
 [controls]
@@ -511,8 +512,9 @@ The script is written with mode `0750` and does the following:
   `99zz-deb-sec-audit-auto-upgrades` (APT keeps the last value it reads)
 - RHEL family: installs `dnf-automatic` (or `dnf5-plugin-automatic`), sets
   `apply_updates = yes` and `upgrade_type = security`, and enables the timer
-- leaves AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings as
-  commented manual-review guidance
+- leaves AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings,
+  and the laptop controls (disk encryption, Secure Boot, screen lock, automatic login), as
+  commented manual-review guidance with the exact setting or file to change
 - logs a warning and continues when a step cannot run (for example, no systemd in a
   container)
 
@@ -589,6 +591,23 @@ sudo ./remediate.sh --apply
 | Mounts (`/proc/mounts`) | `/tmp` and `/dev/shm` are separate mounts with `nodev`, `nosuid` and `noexec` |
 | Network | `ss -tulnp`, or `/proc/net/{tcp,tcp6,udp,udp6}` with `/proc/<pid>/fd` owner lookup when `ss` is missing: protocol, bind address and port, owning process and PID, and public vs loopback exposure |
 | systemd | `NoNewPrivileges`, `ProtectSystem`, `ProtectHome`, `PrivateTmp` for active `ssh`/`sshd`, `nginx`, `apache2`/`httpd`, `postgresql`, `mysql`/`mysqld`/`mariadb`, `docker` and `redis-server`/`redis` units. Aliases are merged by unit `Id`, and each unit is classed `strict`, `partial` or `none`. |
+| Laptops and desktops | `disk.encryption`: `/`, a separate `/home` or `/var`, and every swap area are on dm-crypt (LUKS1/2, plain, BitLocker) or ZFS native encryption, through any LVM or RAID layers (`/proc/self/mountinfo`, `/sys/class/block/*/dm/uuid` and `slaves`); zram swap counts as encrypted. HIGH on laptops, MEDIUM on desktops. `boot.secureboot`: the `SecureBoot` EFI variable is 1 and the firmware is not in setup mode; legacy BIOS boot fails (MEDIUM). `desktop.screenlock`: GNOME, Cinnamon and MATE (`gsettings`) or KDE Plasma (`kscreenlockerrc`) lock after at most 15 minutes idle and ask for the password within 5 seconds (MEDIUM). `login.autologin`: no automatic or timed login in GDM, LightDM or SDDM, and no `agetty --autologin` console override (HIGH). |
+
+**Which machines get the laptop controls.** The machine type is read from files and
+shown in the summary (`Machine:`) and the JSON report (`form_factor`):
+
+- **container:** `/.dockerenv`, `/run/.containerenv`, `container=` in PID 1's
+  environment, or an overlay root;
+- **WSL:** `microsoft` or `WSL` in the kernel release;
+- **virtual machine:** the CPU's `hypervisor` flag, or a hypervisor or cloud vendor in DMI;
+- otherwise the **DMI chassis type** says laptop, desktop or server, and a system battery
+  marks a laptop whose firmware names no chassis.
+
+`disk.encryption` and `boot.secureboot` are evaluated on physical laptops and desktops
+only; elsewhere they are `SKIP`, with the reason. Screen lock and automatic login are
+evaluated wherever a desktop or a graphical login manager is installed, virtual machines
+included. Run as root with no `sudo` caller, as the daily job does, the screen lock of
+every login account is read, each through `runuser` as that user.
 
 ### Windows
 
@@ -993,6 +1012,15 @@ CI also:
   queried; packages from other SUSE modules may be missed.
 - **Containers:** kernel-level checks (sysctl, mounts, MAC) report the host kernel's or
   runtime's state, not the image's.
+- **Linux laptop controls:**
+  - Screen lock is read for GNOME, Cinnamon, MATE and KDE Plasma. Xfce, LXQt, Budgie,
+    COSMIC and window managers are reported as `SKIP`.
+  - Disk encryption means dm-crypt below the filesystem, or ZFS native encryption.
+    Home directories encrypted on their own (fscrypt, eCryptfs) do not count, because
+    the rest of the disk stays readable.
+  - A desktop whose firmware reports no chassis type and has no battery is `unknown`,
+    and its disk encryption and Secure Boot are skipped; `[controls] disabled` and
+    waivers work as for any control.
 - **Service attribution:** package-to-service attribution uses a fixed mapping for the
   monitored units, plus process-name matching. Vulnerable shared libraries (for example
   `libssl3`) are rated as local/IPC, not by every daemon that links them.

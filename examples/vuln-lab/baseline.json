@@ -20,10 +20,30 @@
       "expected": "1",
       "status": "PASS"
     },
+    "boot.secureboot": {
+      "status": "SKIP",
+      "actual": null,
+      "expected": "on"
+    },
+    "desktop.screenlock": {
+      "status": "SKIP",
+      "actual": null,
+      "expected": "locks within 15 min idle, password within 5 s"
+    },
+    "disk.encryption": {
+      "status": "SKIP",
+      "actual": null,
+      "expected": "on (LUKS / dm-crypt or ZFS native encryption)"
+    },
     "firewall.active": {
       "actual": "ufw: active",
       "expected": "active",
       "status": "PASS"
+    },
+    "login.autologin": {
+      "status": "SKIP",
+      "actual": null,
+      "expected": "off"
     },
     "mount./dev/shm.nodev": {
       "actual": "set",

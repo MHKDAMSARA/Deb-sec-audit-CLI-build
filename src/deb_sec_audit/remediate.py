@@ -51,7 +51,20 @@ APT_DROPIN = "/etc/apt/apt.conf.d/99zz-deb-sec-audit-auto-upgrades"
 DNF_CONF = "/etc/dnf/automatic.conf"
 DNF5_CONF = "/etc/dnf/dnf5-plugins/automatic.conf"
 MANUAL_CATEGORIES = frozenset(
-    {"firewall", "systemd", "privilege", "apparmor", "selinux", "mac", "filesystem"}
+    {
+        "firewall",
+        "systemd",
+        "privilege",
+        "apparmor",
+        "selinux",
+        "mac",
+        "filesystem",
+        # laptop and desktop controls (see endpoint.py): no safe automatic fix
+        "encryption",
+        "integrity",
+        "session",
+        "accounts",
+    }
 )
 #: Update controls that have no safe automatic fix and are listed for manual review.
 MANUAL_CONTROLS = frozenset({"zypper.automatic-updates", "updates.automatic"})

@@ -17,10 +17,13 @@ import stat
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deb_sec_audit._utils import CommandRunner, run_command
 from deb_sec_audit.platforms import EXPECTED_MAC, FAMILY_DEBIAN, UPDATE_MECHANISM
+
+if TYPE_CHECKING:
+    from deb_sec_audit.endpoint import Identity
 
 PASS = "PASS"
 FAIL = "FAIL"
@@ -52,8 +55,12 @@ class Limits:
     patch_max_age_days: int = 45
     #: ``win.antivirus.signatures``: Defender signatures at most this many days old.
     signature_max_age_days: int = 7
-    #: ``mac.screenlock``: password required within this many seconds.
+    #: ``mac.screenlock`` and ``desktop.screenlock``: a password is required within this
+    #: many seconds of the screen saver starting.
     screen_lock_max_delay: int = 5
+    #: ``desktop.screenlock`` (Linux): the desktop locks after at most this many seconds
+    #: without input (CIS: 900).
+    screen_idle_max_seconds: int = 900
     #: ``ssh.MaxAuthTries``: at most this many authentication attempts.
     ssh_max_auth_tries: int = 4
 
@@ -186,6 +193,8 @@ class HardeningReport:
     sockets_available: bool = False
     os_name: str = ""
     os_version: str = ""
+    #: Linux: laptop, desktop, server, virtual machine, container, WSL or unknown.
+    form_factor: str = ""
     #: Raw OS facts for the Windows/macOS CVE scan (build, edition, installed KBs...);
     #: internal, not part of the JSON report.
     os_facts: dict[str, Any] = field(default_factory=dict)
@@ -234,6 +243,7 @@ class HardeningReport:
             "sockets_available": self.sockets_available,
             "os_name": self.os_name,
             "os_version": self.os_version,
+            "form_factor": self.form_factor,
         }
 
 
@@ -1933,13 +1943,18 @@ def run_hardening_audit(
     use_sshd_t: bool = True,
     family: str = FAMILY_DEBIAN,
     limits: Limits = DEFAULT_LIMITS,
+    root: Path = Path("/"),
+    identity: Identity | None = None,
 ) -> HardeningReport:
     """Run every hardening check for a distribution ``family``.
 
     Never raises on missing files or binaries. ``family`` selects the MAC module
     expected by default and the automatic-update mechanism (see :mod:`platforms`).
-    ``limits`` carries the thresholds a policy file may change.
+    ``limits`` carries the thresholds a policy file may change. ``root`` and
+    ``identity`` are for the laptop and desktop controls (see :mod:`endpoint`).
     """
+    from deb_sec_audit.endpoint import run_endpoint_checks  # endpoint imports this module
+
     report = HardeningReport()
     report.checks.extend(check_sysctl(proc_root))
 
@@ -1968,6 +1983,16 @@ def run_hardening_audit(
         )
     )
     report.checks.extend(check_mounts(proc_root))
+    form, endpoint_checks = run_endpoint_checks(
+        root=root,
+        proc_root=proc_root,
+        sys_root=sys_root,
+        runner=runner,
+        identity=identity,
+        limits=limits,
+    )
+    report.form_factor = form.kind
+    report.checks.extend(endpoint_checks)
 
     sockets = collect_sockets(runner)
     if sockets is None:

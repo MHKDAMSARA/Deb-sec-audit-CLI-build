@@ -4,6 +4,46 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-05
+
+### Added
+
+- **Linux laptop and desktop controls**, matching what Windows and macOS already
+  check (BitLocker/FileVault, Secure Boot, screen lock, automatic login):
+  - `disk.encryption`: `/`, a separate `/home` or `/var`, and every swap area must be
+    on dm-crypt (LUKS1/2, plain, BitLocker) or ZFS native encryption. The device stack
+    is followed through LVM, RAID and multipath in `/sys/class/block`, so LVM on LUKS
+    (Ubuntu's encrypted install) and btrfs on LUKS (Fedora's) pass. zram swap counts as
+    encrypted; dm-verity and dm-integrity do not. HIGH on laptops, MEDIUM on desktops.
+  - `boot.secureboot`: the `SecureBoot` EFI variable is on and the firmware is not in
+    setup mode. Legacy BIOS boot fails.
+  - `desktop.screenlock`: GNOME, Cinnamon and MATE through `gsettings` (the user's
+    value, else the administrator's dconf default, else the schema's), and KDE Plasma
+    through `kscreenlockerrc` (kiosk `[$i]` entries in `/etc/xdg` win). The desktop
+    must lock after at most 15 minutes idle (CIS) and ask for the password within
+    5 seconds. MATE's minutes are converted. Run as root without `sudo`, as the daily
+    job does, every login account is read, each through `runuser` as that user.
+  - `login.autologin`: automatic or timed login in GDM, LightDM (`conf.d` order) or
+    SDDM (`conf.d`, then `sddm.conf`), or an `agetty --autologin` console override.
+- **Machine type** (`form_factor` in the JSON report, `Machine:` in the summary):
+  container, WSL, virtual machine, or the DMI chassis type (laptop, desktop, server),
+  with a system battery marking laptops whose firmware names no chassis. Disk
+  encryption and Secure Boot are evaluated on physical laptops and desktops only;
+  everywhere else they are `SKIP` with the reason, so server, VM, container and WSL
+  scores do not change.
+- Policy limit `screen_idle_max_seconds` (default 900); `screen_lock_max_delay` now
+  also applies to `desktop.screenlock`.
+- CI builds plain, LUKS2, LVM-on-LUKS2 and dm-crypt swap volumes on loop devices of a
+  real Ubuntu kernel and checks how `disk.encryption` reads each. It also compares
+  `boot.secureboot` with `mokutil --sb-state`, and reads real GNOME settings both as
+  the user and as root through `runuser`.
+
+### Changed
+
+- The fix script lists the four new controls for manual review with the exact
+  setting or file to change; it changes none of them.
+- The vulnerable lab's baseline includes the new controls (skipped in its container).
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

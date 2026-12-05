@@ -269,6 +269,7 @@ def test_audit_falls_back_to_proc_net(tmp_path: Path) -> None:
         apt_dir=tmp_path / "apt",
         suid_dirs=[],
         runner=FakeRunner({}),
+        root=tmp_path,
     )
     assert report.sockets_available
     assert {s.port for s in report.sockets} == {22, 8080}
@@ -307,6 +308,7 @@ def test_rhel_family_audit_uses_selinux_and_dnf(tmp_path: Path) -> None:
         suid_dirs=[],
         runner=timer_runner({"dnf-automatic.timer"}),
         family="rhel",
+        root=tmp_path,
     )
     ids = {c.control_id: c.status for c in report.checks}
     assert ids["selinux.enforcing"] == PASS

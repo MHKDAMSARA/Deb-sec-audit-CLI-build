@@ -278,6 +278,7 @@ def test_run_hardening_audit_degrades_gracefully(tmp_path: Path) -> None:
         apt_dir=tmp_path / "apt",
         suid_dirs=[tmp_path / "bin"],
         runner=FakeRunner({}),
+        root=tmp_path,
     )
     assert report.score is None
     assert report.skipped == len(report.checks)
@@ -311,6 +312,7 @@ def test_run_hardening_audit_full(make_proc, tmp_path: Path) -> None:
         apt_dir=tmp_path / "apt",
         suid_dirs=[tmp_path / "none"],
         runner=runner,
+        root=tmp_path,
     )
     assert report.systemd_available
     assert [s.unit for s in report.services] == ["ssh.service"]

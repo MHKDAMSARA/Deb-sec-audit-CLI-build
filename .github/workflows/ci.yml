@@ -104,6 +104,32 @@ jobs:
           sudo bash install-schedule.sh --remove
           if systemctl cat deb-sec-audit-monitor.timer >/dev/null 2>&1; then echo 'timer still installed'; exit 1; fi
 
+      - name: Laptop controls on a real kernel (LUKS2, LVM on LUKS2, dm-crypt swap, GNOME settings)
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends cryptsetup lvm2 mokutil \
+            gsettings-desktop-schemas libglib2.0-bin dconf-gsettings-backend dbus
+          PY="$(command -v python)"
+          sudo "$PY" .github/scripts/check_laptop_controls.py devices
+          python .github/scripts/check_laptop_controls.py secureboot
+          python .github/scripts/check_laptop_controls.py gsettings "locks after 5 min idle"
+          dbus-run-session -- gsettings set org.gnome.desktop.session idle-delay 0
+          python .github/scripts/check_laptop_controls.py gsettings "never locks when idle"
+          sudo "$PY" .github/scripts/check_laptop_controls.py gsettings-root "$USER" "never locks when idle"
+          dbus-run-session -- gsettings reset org.gnome.desktop.session idle-delay
+          deb-sec-audit scan --skip-cve --json > laptop.json
+          python - <<'EOF'
+          import json
+          report = json.load(open("laptop.json"))["hardening"]
+          checks = {c["control_id"]: c for c in report["checks"]}
+          print("form factor:", report["form_factor"])
+          for cid in ("disk.encryption", "boot.secureboot", "desktop.screenlock", "login.autologin"):
+              print(f"{cid}: {checks[cid]['status']} {checks[cid]['evidence']}")
+              assert checks[cid]["status"] == "SKIP", cid  # a VM with no desktop installed
+          assert report["form_factor"] == "virtual machine"
+          EOF
+
   native:
     name: ${{ matrix.os }} / Python 3.12 (native host checks)
     runs-on: ${{ matrix.os }}

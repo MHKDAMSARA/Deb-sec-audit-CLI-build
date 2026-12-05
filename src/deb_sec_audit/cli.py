@@ -649,7 +649,8 @@ def _render_scan(outcome: ScanOutcome) -> None:
             f"[bold]Host:[/] {escape(hostname)}    "
             f"[bold]OS:[/] {escape(host.pretty_name or 'unknown')}    "
             f"[bold]Family:[/] {host.family} ({host.package_manager})\n"
-            f"[bold]OSV ecosystem:[/] {escape(ecosystems)}\n"
+            f"[bold]OSV ecosystem:[/] {escape(ecosystems)}    "
+            f"[bold]Machine:[/] {escape(hardening.form_factor or 'unknown')}\n"
             f"[bold]CIS hardening score:[/] [{score_style}]{score_txt}[/]  {counts}  "
             f"[bold]Kernel CIS:[/] {kernel_txt} (W_kern {kernel_weight(kernel):.3f})"
         )

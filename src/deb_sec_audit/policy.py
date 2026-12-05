@@ -49,6 +49,7 @@ LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
     "patch_max_age_days": (1, 365),
     "signature_max_age_days": (1, 90),
     "screen_lock_max_delay": (0, 3600),
+    "screen_idle_max_seconds": (60, 7200),
     "ssh_max_auth_tries": (1, 10),
 }
 _TOP_LEVEL = {"limits", "controls", "waivers"}
@@ -381,7 +382,8 @@ password_min_length = 14       # Windows  win.password.min-length
 lockout_threshold_max = 5      # Windows  win.lockout.threshold (1..N attempts pass)
 patch_max_age_days = 45        # Windows  win.updates.recent
 signature_max_age_days = 7     # Windows  win.antivirus.signatures
-screen_lock_max_delay = 5      # macOS    mac.screenlock (seconds)
+screen_lock_max_delay = 5      # macOS and Linux  mac.screenlock, desktop.screenlock (seconds)
+screen_idle_max_seconds = 900  # Linux    desktop.screenlock: lock after this much idle time
 ssh_max_auth_tries = 4         # Linux and macOS  ssh.MaxAuthTries
 
 [controls]
