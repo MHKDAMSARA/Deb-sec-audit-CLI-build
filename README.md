@@ -15,7 +15,7 @@ risk correlation and configuration drift detection, all in one small CLI.**
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
 <p align="center">
-  <a href="docs/REAL_WORLD_TESTING.md"><img src="docs/real-world-results.svg" width="100%" alt="Tested on real machines: Windows 11 laptop (23 controls, patched to the November 2026 update); Windows Server 2025 (10 failing controls, 5 fixed by remediate.ps1, no regressions); macOS 26 on Apple silicon (8 open CVEs, 1 exploited, 10 controls fixed); macOS 15 on Intel (392 open CVEs, 2 exploited, identical offline re-scan); Ubuntu 26.04 (544 packages, 585 CVEs); 8 Linux distributions scanned on every push. 384 tests, SARIF validated, CISA KEV and vendor data, 100% rule-based."></a>
+  <a href="docs/REAL_WORLD_TESTING.md"><img src="docs/real-world-results.svg" width="100%" alt="Tested on real machines, version 0.6: Windows 11 laptop (3 of 23 controls failing, up to date, a drift test caught a new open port); Windows Server 2025 (10 failing controls, 5 fixed by remediate.ps1, up to date, daily scan run as SYSTEM); macOS 26 on Apple silicon (8 open CVEs, 1 exploited, 10 controls fixed); macOS 15 on Intel (392 open CVEs, 2 exploited, identical offline re-scan); Ubuntu 26.04 on WSL on the same laptop (544 packages, 585 CVEs, 1 exploited, daily job in systemd run as root); 8 Linux distributions scanned on every push. 446 tests, SARIF validated, CISA KEV and vendor data, 100% rule-based."></a>
 </p>
 
 `deb-sec-audit scan` runs the native checks of the machine it is on.

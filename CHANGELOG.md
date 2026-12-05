@@ -12,7 +12,8 @@ All notable changes to this project are documented here. The format follows
   sessions on a personal laptop, Windows 11 in PowerShell and Ubuntu 26.04 on WSL 2.
   Each step has its full output, exit code and time. The WSL session includes the daily
   job installed in systemd, run as root and removed. The CI logs of the daily job on
-  the Windows, macOS and Ubuntu runners are kept there as well.
+  the Windows, macOS and Ubuntu runners are kept there as well. The README poster now
+  shows these 0.6.0 results.
 
 - **Organisation policy file** (`scan --policy FILE`, or `DEB_SEC_AUDIT_POLICY`; TOML;
   `deb-sec-audit init-policy` writes a commented template).
