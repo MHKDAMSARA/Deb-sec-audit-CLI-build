@@ -15,6 +15,7 @@ from urllib.parse import unquote
 import httpx
 import pytest
 
+from deb_sec_audit.cli import _os_patch_summary
 from deb_sec_audit.correlator import correlate
 from deb_sec_audit.cve_scanner import (
     CVEScanResult,
@@ -24,6 +25,7 @@ from deb_sec_audit.cve_scanner import (
     Vulnerability,
 )
 from deb_sec_audit.hardening import ListeningSocket
+from deb_sec_audit.html_report import render_html
 from deb_sec_audit.macos_cve import (
     SOFA_URL,
     MacHost,
@@ -652,6 +654,44 @@ def test_network_failure_degrades_to_an_error(tmp_path: Path) -> None:
         )
     assert result.findings == []
     assert any("release list unavailable" in e for e in result.errors)
+    assert result.os_patch is not None and not result.os_patch.determined
+    assert "not determined" in _os_patch_summary(result)
+
+
+def unreachable() -> FeedClient:
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("429 Too Many Requests", request=request)
+
+    return FeedClient(transport=httpx.MockTransport(boom))
+
+
+def test_failed_refresh_with_a_valid_cache_still_reports_up_to_date(tmp_path: Path) -> None:
+    # Seen live on 5 December 2026: MSRC answered 429 to the release-list refresh. The
+    # scan finished from the cache, but a patched laptop was shown as "not determined".
+    clock = Clock()
+    with LocalOSVCache(tmp_path / "c.db", clock=clock) as cache:
+        scan_windows(host(3050), cache, client=FakeAdvisories().client())
+        scan_macos(MacHost("26.3"), cache, client=FakeAdvisories().client())
+        clock.now += 2 * 24 * 3600  # the cached lists are due for a refresh
+        win = scan_windows(host(3050), cache, client=unreachable())
+        mac = scan_macos(MacHost("26.3"), cache, client=unreachable())
+    for result, warning in ((win, "release list refresh failed"), (mac, "using the cached")):
+        assert result.findings == [] and any(warning in e for e in result.errors)
+        patch = result.os_patch
+        assert patch is not None and patch.determined and patch.up_to_date
+        assert "up to date" in _os_patch_summary(result)
+        assert result.to_dict()["os_patch"]["determined"] is True
+
+
+def test_patch_level_without_any_data_is_not_determined(tmp_path: Path) -> None:
+    with LocalOSVCache(tmp_path / "c.db") as cache:
+        mac = scan_macos(MacHost("26.3"), cache, offline=True)
+        win = scan_windows(host(3050), cache, offline=True)
+    for result in (mac, win):
+        assert result.os_patch is not None and not result.os_patch.determined
+        assert "not determined" in _os_patch_summary(result)
+    report = {"cve": {"os_patch": win.os_patch.to_dict()}}
+    assert "not determined" in render_html(report)
 
 
 def test_walk_stops_after_max_months(tmp_path: Path) -> None:

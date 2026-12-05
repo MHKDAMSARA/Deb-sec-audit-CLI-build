@@ -797,7 +797,7 @@ def _os_patch_summary(cve: CVEScanResult) -> str:
         latest += f" ({patch.latest_update}" + (
             f", {patch.latest_release})" if patch.latest_release else ")"
         )
-    if cve.errors and not cve.findings:
+    if not patch.determined:
         state = "[yellow]not determined[/]"
     elif patch.up_to_date:
         state = "[green]up to date[/]"

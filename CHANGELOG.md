@@ -92,6 +92,16 @@ These five bugs were found by the real-world runs.
 - **HTML report layout:** long evidence and fix text now wraps instead of running past
   the edge of the table.
 
+A live demo on the same laptop found one more:
+
+- **Patch level shown as "not determined" on a patched machine.** On 5 December 2026
+  Microsoft's API refused requests (HTTP 429). The Windows scan finished from its
+  cache, but the summary only said "up to date" when there was no warning at all.
+  The HTML report had the opposite fault: it showed "up to date" even when no patch
+  data could be loaded. Both now use a new `os_patch.determined` field in the JSON
+  report, which is true once the comparison with the vendor's releases has finished
+  from live or cached data.
+
 ## [0.5.1] - 2026-12-02
 
 ### Added

@@ -212,6 +212,9 @@ class OSPatchStatus:
     supported: bool | None = None
     undetermined: int = 0
     data_sources: list[str] = field(default_factory=list)
+    #: The comparison with the vendor's releases finished, from live or cached data.
+    #: False when the data was unavailable: then "up to date" cannot be claimed.
+    determined: bool = False
 
     @property
     def up_to_date(self) -> bool:
@@ -225,6 +228,7 @@ class OSPatchStatus:
             "latest": self.latest,
             "latest_update": self.latest_update,
             "latest_release": self.latest_release,
+            "determined": self.determined,
             "up_to_date": self.up_to_date,
             "missing_updates": list(self.missing_updates),
             "checked_releases": list(self.checked_releases),

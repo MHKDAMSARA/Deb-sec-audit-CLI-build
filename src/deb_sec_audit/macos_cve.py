@@ -242,6 +242,7 @@ def _evaluate(
     )  # oldest first: each CVE is attributed to the first release that fixes it
     patch.checked_releases = [r["version"] for r in reversed(newer)] or [host.label]
     patch.missing_updates = [r["name"] for r in reversed(newer)]
+    patch.determined = True
     first_fix: dict[str, dict[str, Any]] = {}
     for release in newer:
         for cve in release["cves"]:

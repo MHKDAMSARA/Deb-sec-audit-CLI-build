@@ -125,8 +125,12 @@ def _cards(report: dict[str, Any]) -> str:
         patch = cve.get("os_patch")
         if patch:
             missing = len(patch.get("missing_updates") or [])
-            state = "up to date" if patch.get("up_to_date") else f"{missing} update(s) missing"
-            css = "good" if patch.get("up_to_date") else "bad"
+            if not patch.get("determined", True):  # reports older than 0.6.0 lack the key
+                state, css = "not determined", "warn"
+            elif patch.get("up_to_date"):
+                state, css = "up to date", "good"
+            else:
+                state, css = f"{missing} update(s) missing", "bad"
             if patch.get("supported") is False:
                 state += " · no longer supported"
                 css = "bad"

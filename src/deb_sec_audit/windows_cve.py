@@ -619,6 +619,7 @@ def _walk(
         f"KB{kb} ({release}, build {_build_text(build)})"
         for kb, (build, release) in sorted(updates.items(), key=lambda i: i[1][0], reverse=True)
     ]
+    patch.determined = True
     if not rows:
         return
 
