@@ -4,6 +4,66 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.1] - 2026-12-07
+
+A bug-fix release. The problems were found by installing the 1.0.0 release files on
+Windows 11 and on Ubuntu (WSL) as a user would, and running the documented commands.
+
+### Fixed
+
+- `schedule` no longer replaces an existing file. Like `init-policy`, it stops with
+  exit code 3 and keeps the file; `--force` replaces it. An installer may have been
+  reviewed or edited before it is run as root or SYSTEM, so it must not change
+  silently. For `schedule` and `init-policy`, a symbolic link counts as an existing
+  file even when the file it points to is missing.
+- The `review` and `install` commands that `schedule` prints, and the command that
+  `init-policy` prints, now work when pasted. A path with spaces or other special
+  characters is quoted for the shell. On Windows that is double quotes, which work in
+  cmd and PowerShell, or PowerShell's single quotes when the path has a `$`, a
+  backtick or a curly double quote. A path that starts with `-` is shown as `./-name`
+  (`.\-name` on Windows), so that it is not read as an option. Each command stays on
+  one line in a narrow terminal.
+- On Linux and macOS, `schedule` shows `bash install-schedule.sh` for the dry-run, as
+  the README does: the dry-run needs no root. Only `--apply` and `--remove` need
+  `sudo`.
+- `schedule` and `init-policy` exit with code 3 and a one-line message when the file
+  cannot be written, instead of a Python traceback.
+- `--help` no longer shows `<bool>` after every on/off option, as if it took a value.
+  This came from typer 0.29, so the dependency is now `typer>=0.27.0,<0.29`. It also
+  keeps out Pydantic, which typer 0.29 added as a requirement.
+- `scan --help` on Windows no longer shows the defaults of `--proc-root` and
+  `--sys-root` as `\proc` and `\sys`.
+- The generated `install-schedule.sh` no longer indents some of its install steps.
+- Text such as `:fire:` in a printed path or message stays as it is; it was turned
+  into an emoji.
+- `python -m deb_sec_audit.cli` now has every command; `init-policy`, `monitor` and
+  `schedule` were missing. The `deb-sec-audit` command and `python -m deb_sec_audit`
+  were not affected.
+
+### Documentation
+
+- README, installation on Windows: the steps now activate the virtual environment,
+  so that `deb-sec-audit` works as the Usage section shows. The README also says what
+  to do in a new terminal and when PowerShell does not allow scripts.
+- README: Windows PowerShell 5.1 converts the output of other programs when it
+  redirects it: `deb-sec-audit scan > report.txt` saves broken table lines, and
+  `--json > report.json` saves a UTF-16 file. The README now shows how to save
+  reports there.
+- README: the exit-code table now lists usage errors (exit code 2).
+
+### Check the download
+
+The release files are built from the tagged commit by the release workflow on GitHub's
+runners. In the folder with the downloaded files:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify deb_sec_audit-1.0.1-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build
+```
+
+Installation and use, including Windows: see the
+[README](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#installation).
+
 ## [1.0.0] - 2026-12-07
 
 The first stable release: the finished tool. Later releases only fix reported bugs.

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -548,8 +550,163 @@ def test_schedule_passes_offline_and_skip_cve_to_the_job(
     result = CliRunner().invoke(app, ["schedule", "--offline", "--skip-cve", "--out", str(out)])
     assert result.exit_code == 0, result.output
     assert '"--offline" "--skip-cve"' in out.read_text(encoding="utf-8")
-    text = " ".join(result.output.split())  # rich wraps long paths
-    assert "review: sudo bash" in text and "install: sudo bash" in text
+    lines = result.output.splitlines()
+    assert f"  review:  bash {shlex.quote(str(out))}" in lines  # the dry-run needs no root
+    assert f"  install: sudo bash {shlex.quote(str(out))} --apply" in lines
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin", "windows"])
+def test_schedule_prints_commands_that_can_be_pasted(
+    system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: system)
+    out = tmp_path / "Sec Reports (x86)" / ("inst.ps1" if system == "windows" else "inst.sh")
+    # A narrow terminal must not break the commands over two lines.
+    result = CliRunner().invoke(app, ["schedule", "--out", str(out)], env={"COLUMNS": "40"})
+    assert result.exit_code == 0, result.output
+    assert out.is_file()
+    lines = result.output.splitlines()
+    if system == "windows":
+        review = f'powershell -NoProfile -ExecutionPolicy Bypass -File "{out}"'
+        assert f"  review:  {review}" in lines
+        assert f"  install: {review} -Apply" in lines
+    else:
+        assert f"  review:  bash {shlex.quote(str(out))}" in lines
+        assert f"  install: sudo bash {shlex.quote(str(out))} --apply" in lines
+
+
+def test_printed_commands_are_quoted_for_the_shell() -> None:
+    command = cli_module._command_line
+    plain = r"C:\Tools\install-schedule.ps1"
+    assert command("windows", "powershell", "-File", plain) == f"powershell -File {plain}"
+    spaced = r"C:\Sec Reports (x86)\a&b\inst.ps1"  # spaces, brackets and & need quotes
+    assert command("windows", "-File", spaced) == f'-File "{spaced}"'
+    # PowerShell expands $ and ` inside double quotes, so these get its literal '...'.
+    assert command("windows", r"C:\Users\me\$new\i.ps1") == r"'C:\Users\me\$new\i.ps1'"
+    assert command("windows", r"C:\a`b\i.ps1") == r"'C:\a`b\i.ps1'"
+    # Curly double quotes end a "..." string in PowerShell; quotes inside '...' are doubled.
+    tricky = "C:\\Bob's \u201cnew\u201d \u2019x\u2019\\i.ps1"
+    expected = "'C:\\Bob''s \u201cnew\u201d \u2019\u2019x\u2019\u2019\\i.ps1'"
+    assert command("windows", tricky) == expected
+    assert command("windows", "C:\\Bob's files\\i.ps1") == '"C:\\Bob\'s files\\i.ps1"'
+    assert command("linux", "bash", "/srv/my dir/install.sh") == "bash '/srv/my dir/install.sh'"
+    assert command("linux", "bash", "/srv/$new/x.sh") == "bash '/srv/$new/x.sh'"
+    assert command("darwin", "bash", "install-schedule.sh") == "bash install-schedule.sh"
+
+
+def test_windows_commands_keep_a_dollar_sign_in_a_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    out = tmp_path / "$new" / "inst.ps1"
+    result = CliRunner().invoke(app, ["schedule", "--out", str(out)], env={"COLUMNS": "40"})
+    assert result.exit_code == 0, result.output
+    review = f"powershell -NoProfile -ExecutionPolicy Bypass -File '{out}'"
+    assert f"  review:  {review}" in result.output.splitlines()
+    assert f"  install: {review} -Apply" in result.output.splitlines()
+
+
+@pytest.mark.parametrize("system", ["linux", "windows"])
+def test_printed_commands_do_not_start_a_path_with_a_dash(
+    system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: system)
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    name = "-x.ps1" if system == "windows" else "-x.sh"
+    result = runner.invoke(app, ["schedule", f"--out={name}"])
+    assert result.exit_code == 0, result.output
+    assert (tmp_path / name).is_file()
+    # "-x.sh" would be read as an option, so the commands show "./-x.sh".
+    shown = cli_module._command_line(system, os.path.join(os.curdir, name))
+    review = (
+        f"powershell -NoProfile -ExecutionPolicy Bypass -File {shown}"
+        if system == "windows"
+        else f"bash {shown}"
+    )
+    assert f"  review:  {review}" in result.output.splitlines()
+    policy = runner.invoke(app, ["init-policy", "--", "-p.toml"])
+    assert policy.exit_code == 0, policy.output
+    assert (tmp_path / "-p.toml").is_file()
+    shown = cli_module._command_line(system, os.path.join(os.curdir, "-p.toml"))
+    assert f"  deb-sec-audit scan --policy {shown}" in policy.output.splitlines()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot contain ':'")
+def test_printed_paths_keep_text_that_looks_like_an_emoji_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    path = tmp_path / ":fire:" / "org.toml"
+    result = CliRunner().invoke(app, ["init-policy", str(path)])
+    assert result.exit_code == 0, result.output
+    assert f"  deb-sec-audit scan --policy {shlex.quote(str(path))}" in result.output.splitlines()
+
+
+def test_schedule_does_not_replace_an_existing_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["schedule"]).exit_code == 0
+    installer = tmp_path / "install-schedule.ps1"  # the default name
+    installer.write_text("# reviewed and edited\n", encoding="utf-8")
+    again = runner.invoke(app, ["schedule", "--time", "04:00"])
+    assert again.exit_code == 3, again.output
+    assert "already exists" in " ".join(again.output.split()) and "--force" in again.output
+    assert installer.read_text(encoding="utf-8") == "# reviewed and edited\n"
+    replaced = runner.invoke(app, ["schedule", "--time", "04:00", "--force"])
+    assert replaced.exit_code == 0, replaced.output
+    assert "$At = '04:00'" in installer.read_text(encoding="utf-8-sig")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symbolic links need extra rights")
+def test_schedule_treats_a_dangling_link_as_an_existing_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    link = tmp_path / "install.sh"
+    link.symlink_to(tmp_path / "elsewhere" / "target.sh")
+    result = CliRunner().invoke(app, ["schedule", "--out", str(link)])
+    assert result.exit_code == 3 and "already exists" in " ".join(result.output.split())
+    assert not (tmp_path / "elsewhere").exists()
+
+
+def test_unwritable_paths_exit_3_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where a folder is needed", encoding="utf-8")
+    runner = CliRunner()
+    for args in (
+        ["schedule", "--out", str(blocker / "install.sh")],
+        ["init-policy", str(blocker / "org.toml")],
+    ):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 3, result.output
+        assert "Cannot write" in " ".join(result.output.split())
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_init_policy_prints_a_command_that_can_be_pasted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    path = tmp_path / "my policy.toml"
+    result = CliRunner().invoke(app, ["init-policy", str(path)], env={"COLUMNS": "40"})
+    assert result.exit_code == 0, result.output
+    expected = f"  deb-sec-audit scan --policy {shlex.quote(str(path))}"
+    assert expected in result.output.splitlines()
+
+
+@pytest.mark.parametrize("system", ["linux", "darwin"])
+def test_bash_installer_install_steps_are_not_indented(system: str) -> None:
+    _, script = generate(system, ARGV, "03:00", STATE)
+    install = script.split('chmod 0750 "$STATE_DIR"\n', 1)[1]
+    assert install.strip()
+    assert [line for line in install.splitlines() if line.startswith(" ")] == []
 
 
 def test_monitor_state_directory_is_private(tmp_path: Path) -> None:

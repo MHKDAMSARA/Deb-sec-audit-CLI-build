@@ -80,6 +80,18 @@ def test_bare_command_prints_help_without_banner_when_piped() -> None:
     assert logo_lines()[0] not in result.output  # CliRunner output is not a terminal
 
 
+@pytest.mark.parametrize("args", [["--help"], ["scan", "--help"], ["schedule", "--help"]])
+def test_help_shows_no_value_for_flags_and_posix_defaults(args: list[str]) -> None:
+    result = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
+    assert result.exit_code == 0, result.output
+    assert "<bool>" not in result.output  # typer 0.29 shows it after every flag
+    if args[0] == "scan":
+        assert "Alternate /proc tree" in result.output and "Alternate /sys tree" in result.output
+        assert "\\proc" not in result.output and "\\sys" not in result.output  # Windows Path
+    if args[0] == "schedule":
+        assert "--force" in result.output
+
+
 def test_scan_on_windows_runs_native_controls(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

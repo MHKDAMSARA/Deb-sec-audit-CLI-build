@@ -14,7 +14,8 @@ risk correlation and configuration drift detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
-**Status:** version 1.0.0 is finished and stable. Later releases only fix reported bugs.
+**Status:** finished and stable. The current release is 1.0.1, which fixes bugs found
+in 1.0.0. Later releases only fix reported bugs.
 
 `deb-sec-audit scan` runs the native checks of the machine it is on.
 
@@ -208,36 +209,45 @@ On Windows and macOS, a different fact source feeds the same report model:
 Requires Python 3.11+ on Linux, Windows or macOS. deb-sec-audit is not published on
 PyPI: install it from the GitHub release or from the source code.
 
-**From the release.** Download `deb_sec_audit-1.0.0-py3-none-any.whl` and `SHA256SUMS`
-from the [1.0.0 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.0)
+**From the release.** Download `deb_sec_audit-1.0.1-py3-none-any.whl` and `SHA256SUMS`
+from the [1.0.1 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.1)
 into one folder. Check the wheel, then install it:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 python3 -m venv .venv && . .venv/bin/activate
-pip install deb_sec_audit-1.0.0-py3-none-any.whl
+pip install deb_sec_audit-1.0.1-py3-none-any.whl
 deb-sec-audit --version
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.0-py3-none-any.whl).Hash   # prints the line only if the file is intact
+(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.1-py3-none-any.whl).Hash   # prints the line only if the file is intact
 python -m venv .venv
-.venv\Scripts\pip install deb_sec_audit-1.0.0-py3-none-any.whl
-.venv\Scripts\deb-sec-audit --version
+.venv\Scripts\pip install deb_sec_audit-1.0.1-py3-none-any.whl
+.venv\Scripts\Activate.ps1
+deb-sec-audit --version
 ```
+
+The `deb-sec-audit` command works in a terminal where the virtual environment is
+active. In a new terminal, go to the folder that holds `.venv` (`cd` to it) and
+activate it again: `. .venv/bin/activate`, or `.venv\Scripts\Activate.ps1` in
+PowerShell. If PowerShell says that running scripts is disabled, run
+`Set-ExecutionPolicy -Scope Process RemoteSigned` first; it allows scripts in that
+window only. You can also skip activation and run `.venv/bin/deb-sec-audit`
+(Windows: `.venv\Scripts\deb-sec-audit`) from that folder.
 
 The release files are built from the tagged commit by the
 [release workflow](.github/workflows/release.yml) on GitHub's runners. With the
 [GitHub CLI](https://cli.github.com/),
-`gh attestation verify deb_sec_audit-1.0.0-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
+`gh attestation verify deb_sec_audit-1.0.1-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
 proves which workflow and commit built the wheel.
 
 **With pipx**, straight from the release tag:
 
 ```bash
-pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.0
+pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.1
 ```
 
 **From the source code**, to read, test or change it:
@@ -295,6 +305,12 @@ writes PowerShell on Windows.
 ```powershell
 deb-sec-audit scan --save-baseline baseline.json --sarif-out results.sarif --remediate-out remediate.ps1
 ```
+
+In Windows PowerShell 5.1 (`powershell.exe`, which comes with Windows), `>` converts
+the text of other programs: `deb-sec-audit scan > report.txt` saves broken table lines,
+and `--json > report.json` saves the file as UTF-16, which some JSON tools cannot read.
+There, write reports with `--html-out` or `--sarif-out`, or let `cmd` do the redirect,
+which keeps the output as it is: `cmd /c "deb-sec-audit scan --json > report.json"`.
 
 Advanced options for labs, forensics and tests: `--proc-root PATH` (alternate `/proc`
 for sysctl and mount checks) and `--sys-root PATH` (alternate `/sys` for AppArmor and
@@ -428,6 +444,9 @@ bash install-schedule.sh              # dry-run: shows exactly what would be ins
 sudo bash install-schedule.sh --apply # install;  --remove uninstalls (reports are kept)
 ```
 
+`schedule` does not replace an installer that is already there, because you may have
+reviewed or changed it; `--force` writes a new one.
+
 | OS | What is installed |
 |----|-------------------|
 | Linux | `deb-sec-audit-monitor.service` + `.timer` (systemd, `Persistent=true`, 15-minute random delay); without systemd, the crontab line to use instead |
@@ -457,7 +476,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.0
+      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.1
       - run: deb-sec-audit scan --sarif-out deb-sec-audit.sarif
       - uses: github/codeql-action/upload-sarif@v4
         with:
@@ -805,11 +824,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v1.0.0
+      A U D I T   v1.0.1
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 1.0.0 ──────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 1.0.1 ──────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9    Machine: virtual machine                               │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 6 skipped)  Kernel CIS: 57% (W_kern   │
@@ -847,7 +866,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 1.0.0 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 1.0.1 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
@@ -950,7 +969,8 @@ publishes ports.
 | `scan --policy` / `monitor --policy` | 3 | the policy file is missing or invalid (the message says where) |
 | `diff` | 0 / 1 / 3 | clean / drift detected / unreadable or invalid snapshot |
 | `monitor` | 0 / 1 / 2 / 3 | done / drift with `--fail-on-drift` / CRITICAL risk with `--fail-on-critical` / state directory or baseline unusable |
-| `schedule`, `init-policy` | 0 / 3 | written / invalid option or existing file |
+| `schedule`, `init-policy` | 0 / 3 | written / invalid value (such as `--time 25:00` or a broken policy file), file already there (without `--force`) or file cannot be written |
+| any command | 2 | usage error, such as an unknown option or a folder given where a file is expected (the message starts with `Usage:`) |
 
 ## Development
 

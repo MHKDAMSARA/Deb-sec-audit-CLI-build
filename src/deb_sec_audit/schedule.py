@@ -112,12 +112,12 @@ WantedBy=timers.target
         f'    log "would run: systemctl daemon-reload && systemctl enable --now {UNIT}.timer"',
         require="command -v systemctl >/dev/null 2>&1 || "
         'die "systemd not found: add this line to root\'s crontab instead: $CRON_LINE"',
-        install='printf \'%s\' "$SERVICE_TEXT" > "$SERVICE_FILE"\n'
-        '    printf \'%s\' "$TIMER_TEXT" > "$TIMER_FILE"\n'
-        '    chmod 0644 "$SERVICE_FILE" "$TIMER_FILE"\n'
-        "    systemctl daemon-reload\n"
-        f"    systemctl enable --now {UNIT}.timer\n"
-        f'    log "installed: systemctl list-timers {UNIT}.timer shows the next run"',
+        install='printf \'%s\' "$SERVICE_TEXT" > "$SERVICE_FILE"\n'  # top level: no indent
+        'printf \'%s\' "$TIMER_TEXT" > "$TIMER_FILE"\n'
+        'chmod 0644 "$SERVICE_FILE" "$TIMER_FILE"\n'
+        "systemctl daemon-reload\n"
+        f"systemctl enable --now {UNIT}.timer\n"
+        f'log "installed: systemctl list-timers {UNIT}.timer shows the next run"',
         remove=f"systemctl disable --now {UNIT}.timer 2>/dev/null || true\n"
         '    rm -f "$SERVICE_FILE" "$TIMER_FILE"\n'
         "    systemctl daemon-reload",
@@ -170,11 +170,11 @@ def macos_script(argv: Sequence[str], hour: int, minute: int, state_dir: str) ->
         require='command -v launchctl >/dev/null 2>&1 || die "launchctl not found: this '
         'installer is for macOS"',
         install=f"launchctl bootout system/{LAUNCHD_LABEL} 2>/dev/null || true\n"
-        '    printf \'%s\' "$PLIST_TEXT" > "$PLIST_FILE"\n'
-        '    chown root:wheel "$PLIST_FILE"\n'
-        '    chmod 0644 "$PLIST_FILE"\n'
-        '    launchctl bootstrap system "$PLIST_FILE"\n'
-        f'    log "installed: launchctl print system/{LAUNCHD_LABEL} shows the job"',
+        'printf \'%s\' "$PLIST_TEXT" > "$PLIST_FILE"\n'
+        'chown root:wheel "$PLIST_FILE"\n'
+        'chmod 0644 "$PLIST_FILE"\n'
+        'launchctl bootstrap system "$PLIST_FILE"\n'
+        f'log "installed: launchctl print system/{LAUNCHD_LABEL} shows the job"',
         remove=f"launchctl bootout system/{LAUNCHD_LABEL} 2>/dev/null || true\n"
         '    rm -f "$PLIST_FILE"',
     )

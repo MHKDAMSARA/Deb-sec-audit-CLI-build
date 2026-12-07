@@ -11,7 +11,10 @@ scripts work the same everywhere.
 from __future__ import annotations
 
 import json
+import os
 import platform as pyplatform
+import re
+import shlex
 import socket
 import sys
 from dataclasses import dataclass, replace
@@ -99,8 +102,9 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
 )
 
-out = Console(highlight=False)
-err = Console(stderr=True, highlight=False)
+# emoji=False: text such as ":fire:" in a path or a package note is printed as it is.
+out = Console(highlight=False, emoji=False)
+err = Console(stderr=True, highlight=False, emoji=False)
 
 STATUS_STYLE = {PASS: "green", FAIL: "bold red", SKIP: "dim", WAIVED: "cyan"}
 STATUS_ORDER = {FAIL: 0, WAIVED: 1, PASS: 2, SKIP: 3}
@@ -272,6 +276,7 @@ def scan(
             "--proc-root",
             help="Alternate /proc tree for sysctl and mount checks.",
             file_okay=False,
+            show_default=False,  # the help names it; a Path prints as \proc on Windows
             rich_help_panel=ADVANCED,
         ),
     ] = DEFAULT_PROC,
@@ -281,6 +286,7 @@ def scan(
             "--sys-root",
             help="Alternate /sys tree for AppArmor and SELinux checks.",
             file_okay=False,
+            show_default=False,
             rich_help_panel=ADVANCED,
         ),
     ] = DEFAULT_SYS,
@@ -948,13 +954,59 @@ def clear_cache(ctx: typer.Context, cache_db: CacheOption = None) -> None:
     out.print(f"Removed {removed} cached entries from {escape(str(path))}")
 
 
-if __name__ == "__main__":  # pragma: no cover
-    app()
-
-
 # --------------------------------------------------------------------------------------
 # policy, monitor, schedule
 # --------------------------------------------------------------------------------------
+
+#: An argument that needs no quotes in cmd, PowerShell or a POSIX shell.
+_PLAIN_ARGUMENT = re.compile(r"[\w.:\\/-]+")
+#: What PowerShell still reads inside double quotes: variables, its escape character,
+#: and the curly double quotes, which end the string like a straight one.
+_POWERSHELL_SPECIAL = re.compile("[$`\u201c\u201d\u201e]")
+#: PowerShell's single quotes; inside '...' each one is written twice.
+_POWERSHELL_QUOTE = re.compile("['\u2018\u2019\u201a\u201b]")
+
+
+def _windows_argument(argument: str) -> str:
+    """``argument`` quoted for cmd and PowerShell (Windows paths cannot contain ")."""
+    if _PLAIN_ARGUMENT.fullmatch(argument):
+        return argument
+    if _POWERSHELL_SPECIAL.search(argument):
+        # PowerShell, the shell the README uses on Windows, would change this inside
+        # double quotes; its single quotes keep every character as it is.
+        return "'" + _POWERSHELL_QUOTE.sub(lambda m: m.group(0) * 2, argument) + "'"
+    return f'"{argument}"'  # double quotes work in both cmd and PowerShell
+
+
+def _command_line(system: str, *argv: str) -> str:
+    """A command to copy and paste, quoted for the shell of ``system``."""
+    if system != "windows":
+        return shlex.join(argv)
+    return " ".join(_windows_argument(a) for a in argv)
+
+
+def _path_argument(path: Path) -> str:
+    """``path`` for a printed command: a leading "-" would make it read as an option."""
+    text = str(path)
+    return os.path.join(os.curdir, text) if text.startswith("-") else text
+
+
+def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newline: str) -> None:
+    """Write ``path``; exit 3 if it exists (unless ``force``) or cannot be written."""
+    if os.path.lexists(path) and not force:  # lexists: a dangling link counts as a file
+        err.print(
+            f"[bold red]{escape(str(path))} already exists[/] (use --force to replace it)",
+            soft_wrap=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding=encoding, newline=newline)
+    except OSError as exc:
+        err.print(
+            f"[bold red]Cannot write {escape(str(path))}:[/] {escape(str(exc))}", soft_wrap=True
+        )
+        raise typer.Exit(EXIT_ERROR) from exc
 
 
 @app.command("init-policy")
@@ -965,15 +1017,10 @@ def init_policy(
     force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
 ) -> None:
     """Write a commented policy template: thresholds, switched-off controls, waivers."""
-    if path.exists() and not force:
-        err.print(f"[bold red]{escape(str(path))} already exists[/] (use --force to replace it)")
-        raise typer.Exit(EXIT_ERROR)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(TEMPLATE, encoding="utf-8", newline="\n")
-    out.print(
-        f"Policy template written to {escape(str(path))}. Edit it, then run:\n"
-        f"  deb-sec-audit scan --policy {escape(str(path))}"
-    )
+    _write_new_file(path, TEMPLATE, force=force, encoding="utf-8", newline="\n")
+    run = _command_line(current_system(), "deb-sec-audit", "scan", "--policy", _path_argument(path))
+    out.print(f"Policy template written to {escape(str(path))}. Edit it, then run:", soft_wrap=True)
+    out.print(f"  {escape(run)}", soft_wrap=True)
 
 
 @app.command()
@@ -1103,6 +1150,9 @@ def schedule(
     skip_cve: Annotated[
         bool, typer.Option("--skip-cve", help="The job skips CVE scanning.")
     ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Replace an existing installer file.")
+    ] = False,
 ) -> None:
     """Write a dry-run-by-default installer that runs 'monitor' every day.
 
@@ -1131,15 +1181,27 @@ def schedule(
         err.print(f"[bold red]{escape(str(exc))}[/]")
         raise typer.Exit(EXIT_ERROR) from exc
     path = out_path or Path(name)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    # An installer may have been reviewed or edited before it runs as root or SYSTEM.
     if system == "windows":
-        path.write_text(script, encoding="utf-8-sig", newline="\r\n")
-        run = f"powershell -NoProfile -ExecutionPolicy Bypass -File {path} -Apply"
+        _write_new_file(path, script, force=force, encoding="utf-8-sig", newline="\r\n")
+        review = _command_line(
+            system,
+            *("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"),
+            _path_argument(path),
+        )
+        install = f"{review} -Apply"
     else:
-        path.write_text(script, encoding="utf-8", newline="\n")
-        run = f"sudo bash {path} --apply"
-    dry = run.removesuffix(" -Apply").removesuffix(" --apply")
+        _write_new_file(path, script, force=force, encoding="utf-8", newline="\n")
+        review = _command_line(system, "bash", _path_argument(path))  # the dry-run needs no root
+        install = f"sudo {review} --apply"
+    # One unwrapped line each, so that the commands can be copied as they are.
     out.print(
-        f"Schedule installer written to {escape(str(path))}. It is dry-run by default:\n"
-        f"  review:  {escape(dry)}\n  install: {escape(run)}"
+        f"Schedule installer written to {escape(str(path))}. It is dry-run by default:",
+        soft_wrap=True,
     )
+    out.print(f"  review:  {escape(review)}", soft_wrap=True)
+    out.print(f"  install: {escape(install)}", soft_wrap=True)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    app()

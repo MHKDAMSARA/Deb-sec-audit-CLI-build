@@ -1,6 +1,6 @@
 """deb-sec-audit: deterministic Linux, Windows and macOS security auditing toolkit."""
 
-__version__ = "1.0.0"
+__version__ = "1.0.1"
 __author__ = "Kemal Damsara"
 __email__ = "kemaldamsara2001@gmail.com"
 
