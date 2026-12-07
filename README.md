@@ -223,20 +223,20 @@ deb-sec-audit --version
 On Windows, in PowerShell:
 
 ```powershell
-(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.1-py3-none-any.whl).Hash   # prints the line only if the file is intact
+(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.1-py3-none-any.whl -ErrorAction Stop).Hash   # prints the line only if the file is intact
 python -m venv .venv
 .venv\Scripts\pip install deb_sec_audit-1.0.1-py3-none-any.whl
-.venv\Scripts\Activate.ps1
+.venv\Scripts\Activate.ps1   # if PowerShell says running scripts is disabled, see below
 deb-sec-audit --version
 ```
 
 The `deb-sec-audit` command works in a terminal where the virtual environment is
 active. In a new terminal, go to the folder that holds `.venv` (`cd` to it) and
-activate it again: `. .venv/bin/activate`, or `.venv\Scripts\Activate.ps1` in
-PowerShell. If PowerShell says that running scripts is disabled, run
-`Set-ExecutionPolicy -Scope Process RemoteSigned` first; it allows scripts in that
-window only. You can also skip activation and run `.venv/bin/deb-sec-audit`
-(Windows: `.venv\Scripts\deb-sec-audit`) from that folder.
+activate it again: `. .venv/bin/activate` on Linux and macOS, or
+`.venv\Scripts\activate` on Windows (cmd or PowerShell). If PowerShell says that
+running scripts is disabled, run `Set-ExecutionPolicy -Scope Process RemoteSigned`
+first; it allows scripts in that window only. You can also skip activation and run
+`.venv/bin/deb-sec-audit` (Windows: `.venv\Scripts\deb-sec-audit`) from that folder.
 
 The release files are built from the tagged commit by the
 [release workflow](.github/workflows/release.yml) on GitHub's runners. With the
@@ -445,7 +445,9 @@ sudo bash install-schedule.sh --apply # install;  --remove uninstalls (reports a
 ```
 
 `schedule` does not replace an installer that is already there, because you may have
-reviewed or changed it; `--force` writes a new one.
+reviewed or changed it; `--force` writes a new one. On Windows, the installer's full
+path must not contain `[` or `]`: Windows PowerShell reads them as wildcards and could
+run a different script.
 
 | OS | What is installed |
 |----|-------------------|
@@ -969,8 +971,8 @@ publishes ports.
 | `scan --policy` / `monitor --policy` | 3 | the policy file is missing or invalid (the message says where) |
 | `diff` | 0 / 1 / 3 | clean / drift detected / unreadable or invalid snapshot |
 | `monitor` | 0 / 1 / 2 / 3 | done / drift with `--fail-on-drift` / CRITICAL risk with `--fail-on-critical` / state directory or baseline unusable |
-| `schedule`, `init-policy` | 0 / 3 | written / invalid value (such as `--time 25:00` or a broken policy file), file already there (without `--force`) or file cannot be written |
-| any command | 2 | usage error, such as an unknown option or a folder given where a file is expected (the message starts with `Usage:`) |
+| `schedule`, `init-policy` | 0 / 3 | written / invalid value (such as `--time 25:00` or a broken policy file), file already there (without `--force`), or the file cannot be written there (for example a folder has that name, or a Windows installer path has `[` or `]`) |
+| any command | 2 | usage error, such as an unknown option or a missing argument (the message starts with `Usage:`) |
 
 ## Development
 

@@ -15,14 +15,21 @@ Windows 11 and on Ubuntu (WSL) as a user would, and running the documented comma
   exit code 3 and keeps the file; `--force` replaces it. An installer may have been
   reviewed or edited before it is run as root or SYSTEM, so it must not change
   silently. For `schedule` and `init-policy`, a symbolic link counts as an existing
-  file even when the file it points to is missing.
+  file even when the file it points to is missing, and a folder with the file's name
+  is reported as a folder.
 - The `review` and `install` commands that `schedule` prints, and the command that
   `init-policy` prints, now work when pasted. A path with spaces or other special
   characters is quoted for the shell. On Windows that is double quotes, which work in
-  cmd and PowerShell, or PowerShell's single quotes when the path has a `$`, a
-  backtick or a curly double quote. A path that starts with `-` is shown as `./-name`
-  (`.\-name` on Windows), so that it is not read as an option. Each command stays on
-  one line in a narrow terminal.
+  cmd and PowerShell; a `$`, a backtick or a curly double quote in the path also gets
+  PowerShell's escape character, a backtick, so that command works in PowerShell only.
+  On Windows the commands give the installer's full path, because `-Apply` runs in an
+  elevated PowerShell, which opens in another folder. A path that starts with `-` or
+  `+` is shown as `./-name`, so that it is not read as an option. Each command stays
+  on one line in a narrow terminal.
+- On Windows, `schedule` stops with exit code 3 when the installer's full path
+  contains `[` or `]`. Windows PowerShell reads them as wildcards in a script path, so
+  the printed command could run a different script, such as one in `Project 2`
+  instead of `Project [2024]`.
 - On Linux and macOS, `schedule` shows `bash install-schedule.sh` for the dry-run, as
   the README does: the dry-run needs no root. Only `--apply` and `--remove` need
   `sudo`.
@@ -34,8 +41,8 @@ Windows 11 and on Ubuntu (WSL) as a user would, and running the documented comma
 - `scan --help` on Windows no longer shows the defaults of `--proc-root` and
   `--sys-root` as `\proc` and `\sys`.
 - The generated `install-schedule.sh` no longer indents some of its install steps.
-- Text such as `:fire:` in a printed path or message stays as it is; it was turned
-  into an emoji.
+- Text such as `:fire:` in a printed path or message now stays as it is; 1.0.0 turned
+  it into an emoji.
 - `python -m deb_sec_audit.cli` now has every command; `init-policy`, `monitor` and
   `schedule` were missing. The `deb-sec-audit` command and `python -m deb_sec_audit`
   were not affected.
@@ -50,6 +57,9 @@ Windows 11 and on Ubuntu (WSL) as a user would, and running the documented comma
   `--json > report.json` saves a UTF-16 file. The README now shows how to save
   reports there.
 - README: the exit-code table now lists usage errors (exit code 2).
+- README, installation on Windows: the hash check now stops with an error when the
+  wheel file is missing. Before, it also printed every line of `SHA256SUMS`, which
+  looked like a pass.
 
 ### Check the download
 

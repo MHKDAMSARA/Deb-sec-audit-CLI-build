@@ -551,8 +551,8 @@ def test_schedule_passes_offline_and_skip_cve_to_the_job(
     assert result.exit_code == 0, result.output
     assert '"--offline" "--skip-cve"' in out.read_text(encoding="utf-8")
     lines = result.output.splitlines()
-    assert f"  review:  bash {shlex.quote(str(out))}" in lines  # the dry-run needs no root
-    assert f"  install: sudo bash {shlex.quote(str(out))} --apply" in lines
+    assert f"  review:  bash {shlex.quote(out.as_posix())}" in lines  # the dry-run needs no root
+    assert f"  install: sudo bash {shlex.quote(out.as_posix())} --apply" in lines
 
 
 @pytest.mark.parametrize("system", ["linux", "darwin", "windows"])
@@ -571,8 +571,8 @@ def test_schedule_prints_commands_that_can_be_pasted(
         assert f"  review:  {review}" in lines
         assert f"  install: {review} -Apply" in lines
     else:
-        assert f"  review:  bash {shlex.quote(str(out))}" in lines
-        assert f"  install: sudo bash {shlex.quote(str(out))} --apply" in lines
+        assert f"  review:  bash {shlex.quote(out.as_posix())}" in lines
+        assert f"  install: sudo bash {shlex.quote(out.as_posix())} --apply" in lines
 
 
 def test_printed_commands_are_quoted_for_the_shell() -> None:
@@ -581,12 +581,13 @@ def test_printed_commands_are_quoted_for_the_shell() -> None:
     assert command("windows", "powershell", "-File", plain) == f"powershell -File {plain}"
     spaced = r"C:\Sec Reports (x86)\a&b\inst.ps1"  # spaces, brackets and & need quotes
     assert command("windows", "-File", spaced) == f'-File "{spaced}"'
-    # PowerShell expands $ and ` inside double quotes, so these get its literal '...'.
-    assert command("windows", r"C:\Users\me\$new\i.ps1") == r"'C:\Users\me\$new\i.ps1'"
-    assert command("windows", r"C:\a`b\i.ps1") == r"'C:\a`b\i.ps1'"
-    # Curly double quotes end a "..." string in PowerShell; quotes inside '...' are doubled.
+    # Inside "..." PowerShell expands $ and reads ` and curly double quotes, so each of
+    # them gets a backtick; the double quotes keep & as text in cmd.
+    assert command("windows", r"C:\Users\me\$new\i.ps1") == r'"C:\Users\me\`$new\i.ps1"'
+    assert command("windows", r"C:\a`b\i.ps1") == r'"C:\a``b\i.ps1"'
+    assert command("windows", r"C:\Tom & Jerry $5\i.ps1") == r'"C:\Tom & Jerry `$5\i.ps1"'
     tricky = "C:\\Bob's \u201cnew\u201d \u2019x\u2019\\i.ps1"
-    expected = "'C:\\Bob''s \u201cnew\u201d \u2019\u2019x\u2019\u2019\\i.ps1'"
+    expected = '"C:\\Bob\'s `\u201cnew`\u201d \u2019x\u2019\\i.ps1"'
     assert command("windows", tricky) == expected
     assert command("windows", "C:\\Bob's files\\i.ps1") == '"C:\\Bob\'s files\\i.ps1"'
     assert command("linux", "bash", "/srv/my dir/install.sh") == "bash '/srv/my dir/install.sh'"
@@ -601,35 +602,100 @@ def test_windows_commands_keep_a_dollar_sign_in_a_path(
     out = tmp_path / "$new" / "inst.ps1"
     result = CliRunner().invoke(app, ["schedule", "--out", str(out)], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
-    review = f"powershell -NoProfile -ExecutionPolicy Bypass -File '{out}'"
+    shown = str(out).replace("$", "`$")  # PowerShell's escape inside double quotes
+    review = f'powershell -NoProfile -ExecutionPolicy Bypass -File "{shown}"'
     assert f"  review:  {review}" in result.output.splitlines()
     assert f"  install: {review} -Apply" in result.output.splitlines()
 
 
+@pytest.mark.parametrize("lead", ["-", "+"])
 @pytest.mark.parametrize("system", ["linux", "windows"])
-def test_printed_commands_do_not_start_a_path_with_a_dash(
-    system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+def test_printed_paths_do_not_start_with_an_option_sign(
+    system: str, lead: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setattr(cli_module, "current_system", lambda: system)
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
-    name = "-x.ps1" if system == "windows" else "-x.sh"
+    name = f"{lead}x.ps1" if system == "windows" else f"{lead}x.sh"
     result = runner.invoke(app, ["schedule", f"--out={name}"])
     assert result.exit_code == 0, result.output
     assert (tmp_path / name).is_file()
-    # "-x.sh" would be read as an option, so the commands show "./-x.sh".
-    shown = cli_module._command_line(system, os.path.join(os.curdir, name))
-    review = (
-        f"powershell -NoProfile -ExecutionPolicy Bypass -File {shown}"
-        if system == "windows"
-        else f"bash {shown}"
-    )
+    if system == "windows":  # the full path: -Apply runs in an elevated PowerShell
+        shown = cli_module._command_line(system, os.path.abspath(name))
+        review = f"powershell -NoProfile -ExecutionPolicy Bypass -File {shown}"
+    else:  # bash reads "-x.sh" and "+x.sh" as options
+        review = f"bash ./{name}"
     assert f"  review:  {review}" in result.output.splitlines()
-    policy = runner.invoke(app, ["init-policy", "--", "-p.toml"])
+    policy = runner.invoke(app, ["init-policy", "--", f"{lead}p.toml"])
     assert policy.exit_code == 0, policy.output
-    assert (tmp_path / "-p.toml").is_file()
-    shown = cli_module._command_line(system, os.path.join(os.curdir, "-p.toml"))
+    assert (tmp_path / f"{lead}p.toml").is_file()
+    prefix = ".\\" if system == "windows" else "./"
+    shown = cli_module._command_line(system, f"{prefix}{lead}p.toml")
     assert f"  deb-sec-audit scan --policy {shown}" in policy.output.splitlines()
+
+
+def test_commands_for_another_computer_use_its_path_syntax(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    result = runner.invoke(app, ["schedule", "--for", "linux", "--out=-x.sh"])
+    assert result.exit_code == 0, result.output
+    assert "  review:  bash ./-x.sh" in result.output.splitlines()
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    result = runner.invoke(app, ["schedule", "--for", "windows", "--out=-x.ps1"])
+    assert result.exit_code == 0, result.output
+    review = "powershell -NoProfile -ExecutionPolicy Bypass -File .\\-x.ps1"
+    assert f"  review:  {review}" in result.output.splitlines()
+
+
+def test_windows_installer_path_must_not_have_brackets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # powershell -File reads [ ] as wildcards: "Project [2024]" can run "Project 2".
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    runner = CliRunner()
+    out = tmp_path / "Project [2024]" / "install-schedule.ps1"
+    result = runner.invoke(app, ["schedule", "--out", str(out)])
+    assert result.exit_code == 3, result.output
+    assert "wildcards" in " ".join(result.output.split())
+    assert not out.parent.exists()
+    folder = tmp_path / "Audit [2026]"  # the current folder is part of the path too
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    assert runner.invoke(app, ["schedule"]).exit_code == 3
+    assert not (folder / "install-schedule.ps1").exists()
+    # An installer written for another computer is not run from this path.
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    assert runner.invoke(app, ["schedule", "--for", "windows"]).exit_code == 0
+
+
+def test_schedule_says_when_the_installer_name_is_a_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "install-schedule.sh").mkdir()  # the default name
+    for args in (["schedule"], ["schedule", "--force"]):
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 3, result.output
+        assert "is a folder, not a file" in " ".join(result.output.split())
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot end in \\")
+def test_messages_show_a_final_backslash_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    first = runner.invoke(app, ["schedule", "--out", "inst\\"])
+    assert first.exit_code == 0, first.output
+    assert "Schedule installer written to inst\\. It is dry-run by default:" in first.output
+    again = runner.invoke(app, ["schedule", "--out", "inst\\"])
+    assert again.exit_code == 3
+    assert "inst\\ already exists" in again.output and "inst\\\\" not in again.output
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot contain ':'")
@@ -640,7 +706,10 @@ def test_printed_paths_keep_text_that_looks_like_an_emoji_code(
     path = tmp_path / ":fire:" / "org.toml"
     result = CliRunner().invoke(app, ["init-policy", str(path)])
     assert result.exit_code == 0, result.output
-    assert f"  deb-sec-audit scan --policy {shlex.quote(str(path))}" in result.output.splitlines()
+    assert (
+        f"  deb-sec-audit scan --policy {shlex.quote(path.as_posix())}"
+        in result.output.splitlines()
+    )
 
 
 def test_schedule_does_not_replace_an_existing_file(
@@ -697,7 +766,7 @@ def test_init_policy_prints_a_command_that_can_be_pasted(
     path = tmp_path / "my policy.toml"
     result = CliRunner().invoke(app, ["init-policy", str(path)], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
-    expected = f"  deb-sec-audit scan --policy {shlex.quote(str(path))}"
+    expected = f"  deb-sec-audit scan --policy {shlex.quote(path.as_posix())}"
     assert expected in result.output.splitlines()
 
 

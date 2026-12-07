@@ -963,19 +963,16 @@ _PLAIN_ARGUMENT = re.compile(r"[\w.:\\/-]+")
 #: What PowerShell still reads inside double quotes: variables, its escape character,
 #: and the curly double quotes, which end the string like a straight one.
 _POWERSHELL_SPECIAL = re.compile("[$`\u201c\u201d\u201e]")
-#: PowerShell's single quotes; inside '...' each one is written twice.
-_POWERSHELL_QUOTE = re.compile("['\u2018\u2019\u201a\u201b]")
 
 
 def _windows_argument(argument: str) -> str:
     """``argument`` quoted for cmd and PowerShell (Windows paths cannot contain ")."""
     if _PLAIN_ARGUMENT.fullmatch(argument):
         return argument
-    if _POWERSHELL_SPECIAL.search(argument):
-        # PowerShell, the shell the README uses on Windows, would change this inside
-        # double quotes; its single quotes keep every character as it is.
-        return "'" + _POWERSHELL_QUOTE.sub(lambda m: m.group(0) * 2, argument) + "'"
-    return f'"{argument}"'  # double quotes work in both cmd and PowerShell
+    # Double quotes keep spaces and & as text in both shells. Inside them PowerShell
+    # still reads $, ` and curly double quotes, so each gets PowerShell's escape
+    # character, a backtick; cmd keeps the backtick, so there such a path fails safely.
+    return '"' + _POWERSHELL_SPECIAL.sub(lambda m: "`" + m.group(0), argument) + '"'
 
 
 def _command_line(system: str, *argv: str) -> str:
@@ -985,17 +982,23 @@ def _command_line(system: str, *argv: str) -> str:
     return " ".join(_windows_argument(a) for a in argv)
 
 
-def _path_argument(path: Path) -> str:
-    """``path`` for a printed command: a leading "-" would make it read as an option."""
-    text = str(path)
-    return os.path.join(os.curdir, text) if text.startswith("-") else text
+def _path_argument(path: Path, system: str) -> str:
+    """``path`` for a command on ``system``; a leading - or + would read as an option."""
+    text = str(path) if system == "windows" else path.as_posix()
+    if text.startswith(("-", "+")):
+        text = (".\\" if system == "windows" else "./") + text
+    return text
 
 
 def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newline: str) -> None:
     """Write ``path``; exit 3 if it exists (unless ``force``) or cannot be written."""
+    # A path is escaped with the text after it, because escape() doubles a final "\".
+    if os.path.isdir(path):
+        err.print(f"[bold red]{escape(f'{path} is a folder, not a file')}[/]", soft_wrap=True)
+        raise typer.Exit(EXIT_ERROR)
     if os.path.lexists(path) and not force:  # lexists: a dangling link counts as a file
         err.print(
-            f"[bold red]{escape(str(path))} already exists[/] (use --force to replace it)",
+            f"[bold red]{escape(f'{path} already exists')}[/] (use --force to replace it)",
             soft_wrap=True,
         )
         raise typer.Exit(EXIT_ERROR)
@@ -1004,7 +1007,7 @@ def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newlin
         path.write_text(text, encoding=encoding, newline=newline)
     except OSError as exc:
         err.print(
-            f"[bold red]Cannot write {escape(str(path))}:[/] {escape(str(exc))}", soft_wrap=True
+            f"[bold red]{escape(f'Cannot write {path}:')}[/] {escape(str(exc))}", soft_wrap=True
         )
         raise typer.Exit(EXIT_ERROR) from exc
 
@@ -1018,9 +1021,10 @@ def init_policy(
 ) -> None:
     """Write a commented policy template: thresholds, switched-off controls, waivers."""
     _write_new_file(path, TEMPLATE, force=force, encoding="utf-8", newline="\n")
-    run = _command_line(current_system(), "deb-sec-audit", "scan", "--policy", _path_argument(path))
-    out.print(f"Policy template written to {escape(str(path))}. Edit it, then run:", soft_wrap=True)
-    out.print(f"  {escape(run)}", soft_wrap=True)
+    system = current_system()
+    run = _command_line(system, "deb-sec-audit", "scan", "--policy", _path_argument(path, system))
+    out.print(escape(f"Policy template written to {path}. Edit it, then run:"), soft_wrap=True)
+    out.print(escape(f"  {run}"), soft_wrap=True)
 
 
 @app.command()
@@ -1183,24 +1187,37 @@ def schedule(
     path = out_path or Path(name)
     # An installer may have been reviewed or edited before it runs as root or SYSTEM.
     if system == "windows":
+        full = os.path.abspath(path)
+        if here and ("[" in full or "]" in full):
+            # powershell -File reads them as wildcards: "Project [2024]" can run the
+            # installer in "Project 2", and no quoting prevents that.
+            reason = (
+                "Windows PowerShell reads [ and ] in a script path as wildcards, so it could "
+                "run another script. Use --out with a path without them."
+            )
+            err.print(
+                f"[bold red]{escape(f'Cannot use {full}:')}[/] {escape(reason)}", soft_wrap=True
+            )
+            raise typer.Exit(EXIT_ERROR)
         _write_new_file(path, script, force=force, encoding="utf-8-sig", newline="\r\n")
+        # -Apply runs in an elevated PowerShell, which opens in another folder, so the
+        # commands give the full path (an installer for another computer: as given).
+        shown = full if here else _path_argument(path, system)
         review = _command_line(
-            system,
-            *("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"),
-            _path_argument(path),
+            system, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shown
         )
         install = f"{review} -Apply"
     else:
         _write_new_file(path, script, force=force, encoding="utf-8", newline="\n")
-        review = _command_line(system, "bash", _path_argument(path))  # the dry-run needs no root
+        review = _command_line(system, "bash", _path_argument(path, system))  # no root needed
         install = f"sudo {review} --apply"
     # One unwrapped line each, so that the commands can be copied as they are.
     out.print(
-        f"Schedule installer written to {escape(str(path))}. It is dry-run by default:",
+        escape(f"Schedule installer written to {path}. It is dry-run by default:"),
         soft_wrap=True,
     )
-    out.print(f"  review:  {escape(review)}", soft_wrap=True)
-    out.print(f"  install: {escape(install)}", soft_wrap=True)
+    out.print(escape(f"  review:  {review}"), soft_wrap=True)
+    out.print(escape(f"  install: {install}"), soft_wrap=True)
 
 
 if __name__ == "__main__":  # pragma: no cover
