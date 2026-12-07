@@ -12,6 +12,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def one_line(text: object) -> str:
+    """``text`` as one line of printable characters, for comments in generated scripts.
+
+    A line break in text from a vendor feed or the system would otherwise end the
+    comment, and the rest of the text would run as a command in ``remediate.sh`` or
+    ``remediate.ps1``. Control and format characters become spaces too.
+    """
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+
+
 def tls_context() -> ssl.SSLContext:
     """Certificate verification that also works behind corporate TLS inspection.
 

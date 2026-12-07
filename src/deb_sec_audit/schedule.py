@@ -20,6 +20,7 @@ from collections.abc import Sequence
 from xml.sax.saxutils import escape as xml_escape
 
 from deb_sec_audit import __version__
+from deb_sec_audit.remediate_windows import PROTECT_FOLDER
 
 UNIT = "deb-sec-audit-monitor"
 LAUNCHD_LABEL = "io.github.mhkdamsara.deb-sec-audit.monitor"
@@ -289,10 +290,11 @@ $StateDir = {_ps(state_dir)}
 $At = '{hour:02d}:{minute:02d}'
 
 function Write-Log([string]$Message) {{ Write-Host ('[deb-sec-audit] ' + $Message) }}
+{PROTECT_FOLDER.rstrip()}
 
 if (-not $Apply -and -not $Remove) {{
     Write-Log 'DRY-RUN mode (pass -Apply to install, -Remove to uninstall)'
-    Write-Log ('would create the state directory ' + $StateDir)
+    Write-Log ('would create the state directory ' + $StateDir + ' (for administrators only)')
     Write-Log ('would register the task "' + $TaskName + '": daily at ' + $At + ' as SYSTEM')
     Write-Log ('    program:   ' + $Execute)
     Write-Log ('    arguments: ' + $Arguments)
@@ -316,11 +318,11 @@ if ($Remove) {{
     exit 0
 }}
 
-New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
-# Reports list this computer's weaknesses: Administrators (S-1-5-32-544) and SYSTEM only.
-& icacls.exe $StateDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' |
-    Out-Null
-if ($LASTEXITCODE -ne 0) {{ Write-Log ('WARNING: could not restrict access to ' + $StateDir) }}
+# Reports list this computer's weaknesses, and SYSTEM writes and deletes files there.
+$Parent = Split-Path -Parent $StateDir
+if ($Parent -and (Split-Path -Leaf $Parent) -eq 'deb-sec-audit') {{ Protect-Folder $Parent }}
+Protect-Folder $StateDir
+Protect-Folder (Join-Path $StateDir 'reports')
 $action = New-ScheduledTaskAction -Execute $Execute -Argument $Arguments
 $trigger = New-ScheduledTaskTrigger -Daily -At $At
 $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount `

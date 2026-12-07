@@ -43,7 +43,7 @@ def test_release_notes_pick_one_section() -> None:
 
 def test_pypi_readme_links_are_absolute_and_pinned() -> None:
     text = (
-        '<a href="docs/X.md"><img src="docs/real-world-results.svg" alt="p"></a>\n'
+        '<a href="docs/X.md"><img src="docs/img/p.svg" alt="p"></a>\n'
         '<img src="docs/img/shot.png" alt="s">\n'
         "See [the guide](docs/RELEASING.md), [a section](#risk-model), "
         "[site](https://example.com) and ![badge](https://img.example/b.svg).\n"
@@ -51,10 +51,7 @@ def test_pypi_readme_links_are_absolute_and_pinned() -> None:
     out = load("pypi_readme").absolutize(text, "owner/repo", "v1.2.3")
     blob = "https://github.com/owner/repo/blob/v1.2.3/"
     assert f'href="{blob}docs/X.md"' in out
-    assert (
-        'src="https://raw.githubusercontent.com/owner/repo/v1.2.3/docs/real-world-results.png"'
-        in out
-    )
+    assert 'src="https://raw.githubusercontent.com/owner/repo/v1.2.3/docs/img/p.svg"' in out
     assert 'src="https://raw.githubusercontent.com/owner/repo/v1.2.3/docs/img/shot.png"' in out
     assert f"[the guide]({blob}docs/RELEASING.md)" in out
     assert "[a section](#risk-model)" in out

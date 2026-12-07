@@ -7,8 +7,8 @@ security matters. Thank you for reporting problems responsibly.
 
 | Version | Security fixes |
 |---------|----------------|
-| 0.5.x (latest) | yes |
-| < 0.5 | no: please upgrade |
+| 1.0.x (latest) | yes |
+| < 1.0 | no: please upgrade |
 
 ## Reporting a vulnerability
 

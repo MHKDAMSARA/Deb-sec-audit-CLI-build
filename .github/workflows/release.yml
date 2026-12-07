@@ -1,7 +1,8 @@
 name: Release
 
-# Push a tag such as v0.5.1 to release; see docs/RELEASING.md.
-# "Run workflow" (workflow_dispatch) only builds and checks the packages: a dry run.
+# Pushing a version tag (vX.Y.Z, matching pyproject.toml and a CHANGELOG.md section)
+# builds and checks the packages, then creates the GitHub Release with them.
+# "Run workflow" (workflow_dispatch) on a branch only builds and checks the packages.
 on:
   push:
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -98,8 +99,9 @@ jobs:
   pypi:
     name: Publish to PyPI
     needs: [build, github-release]
-    # Off until Trusted Publishing is set up on pypi.org and the repository variable
-    # PUBLISH_TO_PYPI is "true" (docs/RELEASING.md). PyPI releases are permanent.
+    # Off: runs only when the repository variable PUBLISH_TO_PYPI is "true" and pypi.org
+    # trusts this workflow and its "pypi" environment (Trusted Publishing). A version
+    # published on PyPI can never be replaced.
     if: github.ref_type == 'tag' && vars.PUBLISH_TO_PYPI == 'true'
     runs-on: ubuntu-24.04
     environment:

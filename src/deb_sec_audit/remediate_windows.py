@@ -25,9 +25,57 @@ from collections.abc import Sequence
 
 from deb_sec_audit import __version__
 from deb_sec_audit import windows as win
+from deb_sec_audit._utils import one_line
 from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import DEFAULT_LIMITS, FAIL, CheckResult, Limits
 from deb_sec_audit.patch_advice import OS_UPDATES_ID, os_update_advice, os_update_comments
+
+#: PowerShell function for the folders the scripts keep private (backups, reports).
+#: Every user may create folders in ``C:\ProgramData``, so another user could create
+#: one of ours first, or put a link (junction) in its place, to read the files or to
+#: redirect what an administrator or SYSTEM writes and deletes there. It refuses both.
+PROTECT_FOLDER = r"""
+# Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18) only. A folder that someone else
+# created first, or a link in its place, could expose the files or redirect what is
+# written or deleted there, so the script stops instead of using it.
+function Protect-Folder([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        New-Item -ItemType Directory -Path $Path | Out-Null
+        $item = Get-Item -LiteralPath $Path -Force
+    }
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Write-Log ('ERROR: ' + $Path + ' is a link or junction; delete it and run again')
+        exit 1
+    }
+    if (-not $item.PSIsContainer) {
+        Write-Log ('ERROR: ' + $Path + ' is a file, not a folder')
+        exit 1
+    }
+    $sid = [Security.Principal.SecurityIdentifier]
+    $owner = (Get-Acl -LiteralPath $Path).GetOwner($sid).Value
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if (@('S-1-5-32-544', 'S-1-5-18', $me) -notcontains $owner) {
+        Write-Log ('ERROR: {0} belongs to {1}, not to an administrator; delete it and run again' -f
+            $Path, $owner)
+        exit 1
+    }
+    # The whole access list is replaced, so no inherited or earlier entry (such as OWNER
+    # RIGHTS from a parent folder) is left, and the result is read back.
+    try {
+        $acl = Get-Acl -LiteralPath $Path
+        $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)', 'Access')
+        Set-Acl -LiteralPath $Path -AclObject $acl
+        $left = @((Get-Acl -LiteralPath $Path).Access | ForEach-Object {
+            $_.IdentityReference.Translate($sid).Value } | Sort-Object -Unique) -join ','
+    } catch {
+        $left = $_.Exception.Message
+    }
+    if ($left -ne 'S-1-5-18,S-1-5-32-544') {
+        Write-Log ('ERROR: could not restrict access to {0} ({1})' -f $Path, $left)
+        exit 1
+    }
+}"""
 
 _HEADER = r"""#Requires -Version 5.1
 <#
@@ -56,6 +104,7 @@ $script:Warnings = 0
 $script:RestartNeeded = $false
 
 function Write-Log([string]$Message) { Write-Host ('[deb-sec-audit] ' + $Message) }
+@@PROTECT_FOLDER@@
 
 function Invoke-Step([string]$Description, [scriptblock]$Action) {
     if (-not $Apply) { Write-Log ('dry-run: ' + $Description); return }
@@ -105,12 +154,9 @@ if ($Apply) {
         Write-Log 'ERROR: -Apply requires an elevated PowerShell (Run as administrator)'
         exit 1
     }
-    New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
-    try {
-        # Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18) only.
-        Invoke-Native 'icacls.exe' @($BackupDir, '/inheritance:r', '/grant:r',
-            '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F')
-    } catch { Write-Log ('WARNING: could not restrict access to ' + $BackupDir) }
+    Protect-Folder ($ProgramData + '\deb-sec-audit')
+    Protect-Folder ($ProgramData + '\deb-sec-audit\backups')
+    Protect-Folder $BackupDir
     Write-Log ('backup directory: ' + $BackupDir)
 } else {
     Write-Log 'DRY-RUN mode (pass -Apply to make changes)'
@@ -140,18 +186,14 @@ def quote(text: str) -> str:
     return "'" + text.replace("'", "''") + "'"
 
 
-def _comment(text: str) -> str:
-    return " ".join(text.split())
-
-
 def _section(title: str, checks: Sequence[CheckResult], handled: set[str]) -> list[str]:
     """Section banner listing the findings it fixes (recorded in ``handled``)."""
     lines = ["", _RULE, f"# {title}", _RULE]
     for check in checks:
         handled.add(check.control_id)
         lines.append(
-            f"#   {check.control_id}: current={_comment(str(check.actual))} "
-            f"expected={_comment(check.expected)}"
+            f"#   {check.control_id}: current={one_line(str(check.actual))} "
+            f"expected={one_line(check.expected)}"
         )
     return lines
 
@@ -388,14 +430,14 @@ def _manual(
         advice = os_update_advice(patch, "windows")
         lines.append(f"Write-Log {quote(f'manual: [{OS_UPDATES_ID}] {advice}')}")
     for check in manual:
-        lines.append(f"# [{check.control_id}] {_comment(check.title)}")
+        lines.append(f"# [{check.control_id}] {one_line(check.title)}")
         lines.append(
-            f"#     current: {_comment(str(check.actual))}  expected: {_comment(check.expected)}"
+            f"#     current: {one_line(str(check.actual))}  expected: {one_line(check.expected)}"
         )
         if check.remediation:
-            lines.append(f"#     suggestion: {_comment(check.remediation)}")
+            lines.append(f"#     suggestion: {one_line(check.remediation)}")
         lines.append(
-            f"Write-Log {quote(f'manual: [{check.control_id}] {_comment(check.remediation)}')}"
+            f"Write-Log {quote(f'manual: [{check.control_id}] {one_line(check.remediation)}')}"
         )
     return lines
 
@@ -420,4 +462,6 @@ def generate_powershell_script(
     sections += _manual(failed, handled, patch)
     if not sections:
         sections = ["", "# No remediable findings.", "Write-Log 'nothing to do'"]
-    return "\n".join([_HEADER.replace("@@VERSION@@", __version__), *sections, _FOOTER])
+    header = _HEADER.replace("@@VERSION@@", __version__)
+    header = header.replace("@@PROTECT_FOLDER@@", PROTECT_FOLDER.strip("\n"))
+    return "\n".join([header, *sections, _FOOTER])

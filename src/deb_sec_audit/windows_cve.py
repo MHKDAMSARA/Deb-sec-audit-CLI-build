@@ -94,6 +94,9 @@ _IMPACT_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _BUILD = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+#: A release ID: ``2026-Nov``, but MSRC has also served ``Dec-2026``, ``2018-FEB`` and
+#: ``2017-May-B``. IDs end up in fix-script comments, so nothing else is accepted.
+_RELEASE_ID = re.compile(r"[0-9A-Za-z-]{1,20}")
 
 
 # --------------------------------------------------------------------------------------
@@ -213,7 +216,7 @@ class MSRCClient:
                 "current": str(item.get("CurrentReleaseDate") or ""),
             }
             for item in data.get("value") or []
-            if isinstance(item, dict) and item.get("ID")
+            if isinstance(item, dict) and _RELEASE_ID.fullmatch(str(item.get("ID") or ""))
         ]
         return sorted(releases, key=lambda r: (r["initial"], r["id"]), reverse=True)
 
@@ -568,6 +571,7 @@ def _walk(
     missing: dict[str, dict[str, Any]] = {}
     fixed_later: set[str] = set()
     newest: dict[str, str] | None = None
+    newest_compared = False  # a row of the newest release had a build or KB to compare
     dropped_in: str | None = None
     for index, release in enumerate(releases[:max_months]):
         rows = _rows(ctx, product, release)
@@ -587,7 +591,10 @@ def _walk(
             status = row_status(row, host)
             if status == UNKNOWN:
                 patch.undetermined += 1
-            elif status == FIXED:
+                continue
+            if release is newest:
+                newest_compared = True
+            if status == FIXED:
                 fixed_later.add(row["cve"])
             else:
                 month_missing = True
@@ -619,7 +626,9 @@ def _walk(
         f"KB{kb} ({release}, build {_build_text(build)})"
         for kb, (build, release) in sorted(updates.items(), key=lambda i: i[1][0], reverse=True)
     ]
-    patch.determined = True
+    # "Up to date" needs at least one comparison in the newest release, not only rows
+    # whose fix could not be compared (no build listed, KB not installed).
+    patch.determined = newest_compared
     if not rows:
         return
 

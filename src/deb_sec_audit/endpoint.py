@@ -162,7 +162,13 @@ def _container_marker(root: Path, proc_root: Path, mounts: Sequence[MountEntry])
     if match:
         return f"PID 1 environment: container={match.group(1).decode(errors='replace')}"
     top = root_mount(mounts)
-    if top is not None and top.fstype in _OVERLAY_FS and find_mount(mounts, "/sysroot") is None:
+    # A container's lower layers are host paths it cannot see. On overlayroot, Raspberry
+    # Pi OS's overlay file system or a live session they are visible.
+    if (
+        top is not None
+        and top.fstype in _OVERLAY_FS
+        and not any(_under(root, lower).exists() for lower in _lower_dirs(top))
+    ):
         return f"/ is an {top.fstype} filesystem"
     return None
 
@@ -238,6 +244,7 @@ class MountEntry:
     fstype: str
     source: str
     device: str  # major:minor
+    options: str = ""  # per-superblock options, e.g. an overlay's lowerdir=
 
 
 def _unescape(value: str) -> str:
@@ -251,8 +258,20 @@ def parse_mountinfo(text: str) -> list[MountEntry]:
         fields, rest = head.split(), tail.split()
         if not sep or len(fields) < 5 or len(rest) < 2:
             continue
-        entries.append(MountEntry(_unescape(fields[4]), rest[0], _unescape(rest[1]), fields[2]))
+        options = rest[2] if len(rest) > 2 else ""
+        entries.append(
+            MountEntry(_unescape(fields[4]), rest[0], _unescape(rest[1]), fields[2], options)
+        )
     return entries
+
+
+def _lower_dirs(mount: MountEntry) -> list[str]:
+    """The ``lowerdir=`` layers of an overlay mount, as absolute paths."""
+    for option in mount.options.split(","):
+        if option.startswith("lowerdir="):
+            layers = _unescape(option.removeprefix("lowerdir=")).split(":")
+            return [layer.rstrip("/") or "/" for layer in layers if layer.startswith("/")]
+    return []
 
 
 def read_mountinfo(proc_root: Path = DEFAULT_PROC) -> list[MountEntry]:
@@ -266,11 +285,16 @@ def find_mount(mounts: Sequence[MountEntry], mount_point: str) -> MountEntry | N
 
 
 def root_mount(mounts: Sequence[MountEntry]) -> MountEntry | None:
-    """``/``, or ``/sysroot`` on image-based systems (OSTree) whose ``/`` is composefs."""
+    """``/``; for an overlay ``/``, the filesystem that holds its data: ``/sysroot`` on
+    image-based systems (OSTree, composefs), or the lower layer on overlayroot."""
     top = find_mount(mounts, "/")
-    if top is not None and top.fstype in _OVERLAY_FS:
-        return find_mount(mounts, "/sysroot") or top
-    return top
+    if top is None or top.fstype not in _OVERLAY_FS:
+        return top
+    sysroot = find_mount(mounts, "/sysroot")
+    if sysroot is not None:
+        return sysroot
+    lowers = (find_mount(mounts, lower) for lower in _lower_dirs(top))
+    return next((m for m in lowers if m is not None and m.fstype not in _OVERLAY_FS), top)
 
 
 def _containing_mount(mounts: Sequence[MountEntry], path: str) -> MountEntry | None:
@@ -365,12 +389,7 @@ def mount_encryption(
     """Is the filesystem of ``mount`` on an encrypted device?"""
     what = mount.mount_point
     if mount.fstype == "zfs":
-        result = runner(["zfs", "get", "-H", "-o", "value", "encryption", mount.source])
-        if result is None or not result.ok or not result.stdout.strip():
-            return Encryption(what, None, "", f"zfs get encryption {mount.source} failed")
-        value = result.stdout.strip().splitlines()[0]
-        chain = f"zfs get encryption {mount.source}: {value}"
-        return Encryption(what, None if value in ("off", "-") else f"ZFS {value}", chain)
+        return _zfs_encryption(what, mount.source, devices, runner)
     name = devices.by_number(mount.device) or devices.by_path(mount.source)
     if name is None:
         return Encryption(
@@ -378,6 +397,37 @@ def mount_encryption(
         )
     kind, chain = devices.encryption(name)
     return Encryption(what, kind, f"{what} on {chain}")
+
+
+def _zfs_encryption(
+    what: str, dataset: str, devices: BlockDevices, runner: CommandRunner
+) -> Encryption:
+    """ZFS native encryption of ``dataset``; without it, whether every device of its pool
+    is encrypted (ZFS on LUKS)."""
+    result = runner(["zfs", "get", "-H", "-o", "value", "encryption", dataset])
+    if result is None or not result.ok or not result.stdout.strip():
+        return Encryption(what, None, "", f"zfs get encryption {dataset} failed")
+    value = result.stdout.strip().splitlines()[0]
+    native = f"zfs get encryption {dataset}: {value}"
+    if value not in ("off", "-"):
+        return Encryption(what, f"ZFS {value}", native)
+    pool = dataset.split("/", 1)[0]
+    listing = runner(["zpool", "list", "-v", "-H", "-P", "-L", pool])
+    if listing is None or not listing.ok:
+        return Encryption(what, None, "", f"{native}; zpool list {pool} failed")
+    paths = [
+        field.strip()
+        for line in listing.stdout.splitlines()
+        for field in line.split("\t")
+        if field.strip().startswith("/dev/")
+    ]
+    names = [devices.by_path(path) for path in paths]
+    if not paths or None in names:
+        return Encryption(what, None, "", f"{native}; devices of pool {pool} not found")
+    below = [devices.encryption(name) for name in names if name is not None]
+    chain = f"{what} on ZFS pool {pool} ({native}) → " + " + ".join(c for _, c in below)
+    plain = [c for kind, c in below if kind is None]
+    return Encryption(what, None if plain else below[0][0], chain)
 
 
 def swap_encryption(
@@ -568,13 +618,30 @@ def _login_defs(root: Path) -> tuple[int, int]:
     return values["UID_MIN"], values["UID_MAX"]
 
 
+def _nss_account(root: Path, key: str | int) -> tuple[str, int, str] | None:
+    """An account (by name or uid) from the system's user database, which also covers
+    LDAP, SSSD and systemd-homed users missing from ``/etc/passwd``. Only when auditing
+    the running system."""
+    if root != DEFAULT_ROOT:
+        return None
+    try:
+        import pwd  # POSIX only
+
+        entry = pwd.getpwnam(key) if isinstance(key, str) else pwd.getpwuid(key)
+    except (ImportError, KeyError, OverflowError):
+        return None
+    return entry.pw_name, entry.pw_uid, entry.pw_dir
+
+
 def desktop_users(root: Path, identity: Identity) -> list[DesktopUser]:
     """The person at this desktop: the sudo caller, the auditing user, or (run as root
     with no caller, e.g. by the daily job) every login account with a home directory."""
     users = _passwd(root)
     if identity.uid == 0:
         if identity.sudo_user and identity.sudo_user != "root":
-            return [DesktopUser(n, u, h, False) for n, u, h, _ in users if n == identity.sudo_user]
+            caller = [(n, u, h) for n, u, h, _ in users if n == identity.sudo_user]
+            account = caller[0] if caller else _nss_account(root, identity.sudo_user)
+            return [DesktopUser(*account, False)] if account else []
         low, high = _login_defs(root)
         return [
             DesktopUser(n, u, h, False)
@@ -589,6 +656,9 @@ def desktop_users(root: Path, identity: Identity) -> list[DesktopUser]:
     if match:
         name, uid, home, _ = match[0]
         return [DesktopUser(name, uid, home, True)]
+    account = _nss_account(root, identity.uid) if identity.uid is not None else None
+    if account:
+        return [DesktopUser(*account, True)]
     if identity.user:
         return [DesktopUser(identity.user, identity.uid or -1, f"/home/{identity.user}", True)]
     return []
@@ -899,13 +969,16 @@ def check_screen_lock(
         if kde:
             states.append(kde_lock(root, user, limits))
     read = [s for s in states if s.ok is not None]
-    evidence = "; ".join(s.evidence for s in read)
-    if others:
-        evidence += f"; not read: {', '.join(others)}"
     if not read:
         return spec.skip("; ".join(s.text for s in states))
     many = len(users) > 1
+    unread = [f"{s.desktop}{f' ({s.user})' if many else ''}" for s in states if s.ok is None]
+    evidence = "; ".join(s.evidence for s in read)
+    if unread or others:
+        evidence += f"; not read: {', '.join(unread + others)}"
     actual = "; ".join(f"{s.desktop}{f' ({s.user})' if many else ''}: {s.text}" for s in read)
+    if unread:  # a PASS must not hide a user or desktop that was never checked
+        actual += f"; could not read {', '.join(unread)}"
     failed = [s for s in read if not s.ok]
     fixes = list(dict.fromkeys(s.fix for s in (failed or read) if s.fix))
     spec = replace(spec, remediation=" | ".join(fixes))
@@ -927,7 +1000,8 @@ GDM_BINARIES = ("/usr/sbin/gdm3", "/usr/sbin/gdm", "/usr/bin/gdm")
 GDM_FILES = ("/etc/gdm3/custom.conf", "/etc/gdm3/daemon.conf", "/etc/gdm/custom.conf")
 LIGHTDM_BINARIES = ("/usr/sbin/lightdm", "/usr/bin/lightdm")
 SDDM_BINARIES = ("/usr/bin/sddm",)
-_GETTY_AUTOLOGIN = re.compile(r"(?:--autologin|\s-a)\s+(\S+)")
+#: agetty's ``--autologin USER``, ``--autologin=USER``, ``-a USER`` or ``-aUSER``.
+_GETTY_AUTOLOGIN = re.compile(r"(?:--autologin(?:=|\s+)|\s-a\s*)([^\s=-]\S*)")
 
 
 @dataclass(frozen=True)
@@ -944,9 +1018,17 @@ def _last(entries: Sequence[IniEntry], key: str) -> IniEntry | None:
     return found[-1] if found else None
 
 
+def _gdm_files(root: Path) -> list[str]:
+    """The GDM config files to read. A GDM build reads one file (Debian: daemon.conf,
+    Ubuntu: custom.conf); when both exist, the one the gdm3 package ships is it."""
+    present = [p for p in GDM_FILES if _under(root, p).is_file()]
+    shipped = set((_read(_under(root, "/var/lib/dpkg/info/gdm3.conffiles")) or "").split())
+    return [p for p in present if p in shipped] or present
+
+
 def gdm_autologin(root: Path) -> list[Autologin]:
     found = []
-    for path in GDM_FILES:
+    for path in _gdm_files(root):
         daemon = [e for e in _ini_files(root, [path]) if e.section == "daemon"]
         for flag, user_key, label in (
             ("AutomaticLoginEnable", "AutomaticLogin", "automatic login"),
@@ -975,7 +1057,11 @@ def lightdm_autologin(root: Path) -> list[Autologin]:
     final: dict[str, IniEntry] = {}
     for entry in _ini_files(root, files):
         if entry.section.startswith("Seat") and entry.key == "autologin-user":
-            final[entry.section] = entry  # later files override earlier ones
+            # [SeatDefaults] is the old name of [Seat:*]; later files override earlier ones
+            seat = "Seat:*" if entry.section == "SeatDefaults" else entry.section
+            final[seat] = entry
+    if "Seat:seat0" in final:  # the first seat's own setting overrides [Seat:*] for it
+        final.pop("Seat:*", None)
     return [
         Autologin(
             f"LightDM [{e.section}]",
@@ -1003,11 +1089,11 @@ def sddm_autologin(root: Path) -> list[Autologin]:
 
 
 def getty_autologin(root: Path) -> list[Autologin]:
-    """``agetty --autologin`` in a systemd getty override (console auto-login)."""
+    """``agetty --autologin`` in a systemd getty or autovt override (console auto-login)."""
     found = []
     base = "/etc/systemd/system"
     for unit in _listdir(_under(root, base)):
-        if "getty" not in unit:
+        if "getty" not in unit and not unit.startswith("autovt@"):
             continue
         if unit.endswith(".service.d"):
             paths = _conf_d(root, f"{base}/{unit}")

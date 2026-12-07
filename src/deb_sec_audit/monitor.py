@@ -15,7 +15,10 @@ on Linux and macOS, the Application event log through ``eventcreate`` on Windows
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
+import stat
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -69,6 +72,10 @@ class RunSummary:
         return asdict(self)
 
 
+#: The files of one run in ``reports/``, named after its time stamp (see :func:`_stamp`).
+_RUN_FILE = re.compile(r"(\d{8}T\d{6}Z)\.(?:json|html|sarif|drift\.json)")
+
+
 def _stamp(generated_at: str) -> str:
     """``2026-12-02T03:00:05+00:00`` -> ``20261202T030005Z`` (file names sort by time)."""
     moment = datetime.fromisoformat(generated_at)
@@ -106,6 +113,9 @@ def record_run(
         # Reports list this computer's weaknesses: owner and group only (POSIX).
         state_dir.mkdir(parents=True, mode=0o750)
     reports = state_dir / "reports"
+    if _is_link(reports):
+        # Old runs are deleted from here: a link could point that at other files.
+        raise OSError(f"{reports} is a link or junction; delete it and run again")
     reports.mkdir(parents=True, exist_ok=True, mode=0o750)
     stamp = _stamp(report["generated_at"])
     summary = _summary(report, stamp)
@@ -144,12 +154,31 @@ def record_run(
     return summary
 
 
+def _is_link(path: Path) -> bool:
+    """A symbolic link, or a Windows junction or other reparse point."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    attributes = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 def rotate(reports: Path, keep: int) -> list[str]:
-    """Delete the files of all but the newest ``keep`` runs; returns the removed stamps."""
-    stamps = sorted({p.name.split(".", 1)[0] for p in reports.iterdir() if p.is_file()})
+    """Delete the files of all but the newest ``keep`` runs; returns the removed stamps.
+
+    Only files that :func:`record_run` writes are touched (``<stamp>.json`` and the
+    like), never links, so nothing else in the folder can be deleted by mistake.
+    """
+    runs: dict[str, list[Path]] = {}
+    for path in reports.iterdir():
+        match = _RUN_FILE.fullmatch(path.name)
+        if match and not _is_link(path) and path.is_file():
+            runs.setdefault(match.group(1), []).append(path)
+    stamps = sorted(runs)
     removed = stamps[: max(0, len(stamps) - max(1, keep))]
     for stamp in removed:
-        for path in reports.glob(f"{stamp}.*"):
+        for path in runs[stamp]:
             path.unlink()
     return removed
 

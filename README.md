@@ -14,9 +14,7 @@ risk correlation and configuration drift detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
-<p align="center">
-  <a href="docs/REAL_WORLD_TESTING.md"><img src="docs/real-world-results.svg" width="100%" alt="Tested on real machines, version 0.6: Windows 11 laptop (3 of 23 controls failing, up to date, a drift test caught a new open port); Windows Server 2025 (10 failing controls, 5 fixed by remediate.ps1, up to date, daily scan run as SYSTEM); macOS 26 on Apple silicon (8 open CVEs, 1 exploited, 10 controls fixed); macOS 15 on Intel (392 open CVEs, 2 exploited, identical offline re-scan); Ubuntu 26.04 on WSL on the same laptop (544 packages, 585 CVEs, 1 exploited, daily job in systemd run as root); 8 Linux distributions scanned on every push. 446 tests, SARIF validated, CISA KEV and vendor data, 100% rule-based."></a>
-</p>
+**Status:** version 1.0.0 is finished and stable. Later releases only fix reported bugs.
 
 `deb-sec-audit scan` runs the native checks of the machine it is on.
 
@@ -60,32 +58,6 @@ the terminal, JSON, drift baselines, a dry-run remediation script (bash, or Powe
 on Windows) or **SARIF v2.1.0** for GitHub Code Scanning.
 
 There is no AI and no heuristics: the same input always produces the same output.
-
-## Tested in the real world
-
-These are not just unit tests: each row is a real machine with live Microsoft, Apple,
-OSV and CISA data. Full results, and what has **not** been tested on real hardware yet,
-are in [docs/REAL_WORLD_TESTING.md](docs/REAL_WORLD_TESTING.md).
-
-**It is not only for servers.** Version 0.6.0 was recorded command by command on a
-personal laptop:
-- in Windows PowerShell: the scan, a policy, the HTML report, drift detection and the
-  daily-scan installer;
-- in Ubuntu on WSL 2: 544 packages with live data, and the daily job installed in
-  systemd, run as root and removed.
-
-Every command and its full output are in **[docs/evidence](docs/evidence/README.md)**,
-along with the daily job installed for real on GitHub's Windows, macOS and Ubuntu
-runners. Those runs found five bugs, all fixed before the release.
-
-| Machine | What the scan found | Fix script |
-|---|---|---|
-| Windows 11 26H2 laptop (PowerShell, not elevated) | 23 controls, 87.0%, and 95.5% with its policy (BitLocker waived); up to date; a test port caused drift, which was detected; with the build set back to an older one, 598 open CVEs, with SMB and RPC exposure ranked CRITICAL | dry-run OK, `-Apply` refused without admin |
-| Ubuntu 26.04 on WSL 2, same laptop | 544 packages, 585 CVEs, 1 exploited in the wild (CRITICAL); offline re-scan identical; daily systemd job run as root | `bash -n` and dry-run OK |
-| Windows Server 2025 (GitHub runner) | 10 failing controls; up to date | 5 controls fixed by `-Apply`, nothing regressed |
-| macOS 26.7.2, Apple silicon (GitHub runner) | 14 failing controls; 26.7.3 missing: 8 CVEs, 1 exploited | 10 controls fixed with `sudo` (bash 3.2) |
-| macOS 15.7.9, Intel (GitHub runner) | 4 releases missing: 392 CVEs, 2 exploited | 10 controls fixed with `sudo` |
-| Debian, Ubuntu, Rocky, AlmaLinux, RHEL, openSUSE, Alpine, Fedora | live scans in their official containers on every push | – |
 
 ---
 
@@ -233,7 +205,42 @@ On Windows and macOS, a different fact source feeds the same report model:
 
 ## Installation
 
-Requires Python 3.11+ on Linux, Windows or macOS.
+Requires Python 3.11+ on Linux, Windows or macOS. deb-sec-audit is not published on
+PyPI: install it from the GitHub release or from the source code.
+
+**From the release.** Download `deb_sec_audit-1.0.0-py3-none-any.whl` and `SHA256SUMS`
+from the [1.0.0 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.0)
+into one folder. Check the wheel, then install it:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+python3 -m venv .venv && . .venv/bin/activate
+pip install deb_sec_audit-1.0.0-py3-none-any.whl
+deb-sec-audit --version
+```
+
+On Windows, in PowerShell:
+
+```powershell
+(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.0-py3-none-any.whl).Hash   # prints the line only if the file is intact
+python -m venv .venv
+.venv\Scripts\pip install deb_sec_audit-1.0.0-py3-none-any.whl
+.venv\Scripts\deb-sec-audit --version
+```
+
+The release files are built from the tagged commit by the
+[release workflow](.github/workflows/release.yml) on GitHub's runners. With the
+[GitHub CLI](https://cli.github.com/),
+`gh attestation verify deb_sec_audit-1.0.0-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
+proves which workflow and commit built the wheel.
+
+**With pipx**, straight from the release tag:
+
+```bash
+pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.0
+```
+
+**From the source code**, to read, test or change it:
 
 ```bash
 git clone https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git
@@ -242,20 +249,6 @@ python3 -m venv .venv && . .venv/bin/activate      # Windows: .venv\Scripts\acti
 pip install -e ".[dev]"        # or: pip install .   /   make install
 deb-sec-audit --version
 ```
-
-Or install it as an isolated tool:
-
-```bash
-pipx install deb-sec-audit       # from PyPI, once the first release is published
-pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git   # latest main
-```
-
-Each [GitHub Release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases)
-carries the wheel, the source package and `SHA256SUMS`, built by CI from the tagged
-commit. Check a download with `sha256sum -c SHA256SUMS`. On releases made while the
-repository is public, `gh attestation verify <wheel> --repo
-MHKDAMSARA/Deb-sec-audit-CLI-build` also proves which workflow built it. See
-[docs/RELEASING.md](docs/RELEASING.md).
 
 The runtime dependencies are `typer`, `rich` and `httpx`, plus the standard library.
 There are no AI or LLM libraries.
@@ -399,13 +392,6 @@ email, works in light and dark mode, and prints cleanly to PDF. It is rendered f
 the same data as `--json`. Every value from the scanned computer or an advisory feed is
 escaped, and only `http(s)` links are made clickable.
 
-<p align="center">
-  <img src="docs/evidence/img/wsl-html-report.png" width="80%" alt="HTML report of a real laptop's Ubuntu (WSL): score 80.0%, 196 vulnerable packages, one CVE exploited in the wild ranked CRITICAL, failed and waived controls with their fixes">
-</p>
-
-The report above is from a real laptop's Ubuntu on WSL; see
-[docs/evidence](docs/evidence/README.md).
-
 ### Scheduled scans
 
 `monitor` is the scheduled form of `scan`. Each run keeps history, compares with the
@@ -428,7 +414,11 @@ Application event log through `eventcreate`: source `deb-sec-audit`, event 100 w
 all is well, 101 when there is drift, a CRITICAL risk or an exploited CVE. That makes
 it easy to forward to a SIEM. `--fail-on-drift` and `--fail-on-critical` also turn
 them into exit codes. The state directory is created readable by its owner and group
-only.
+only. On Windows the installer creates the folder for Administrators and SYSTEM only,
+and stops if it already exists as a link (junction) or belongs to another user: in
+`C:\ProgramData` any user can create folders, and the daily job writes and deletes files
+there as SYSTEM. Only the run files it wrote itself are ever deleted when old runs are
+rotated.
 
 `schedule` writes the installer that runs `monitor` every day as root or SYSTEM:
 
@@ -446,6 +436,13 @@ sudo bash install-schedule.sh --apply # install;  --remove uninstalls (reports a
 
 The job runs the same Python installation that wrote the installer
 (`python -m deb_sec_audit monitor ...`), so it works from a virtualenv or pipx too.
+That installation then runs as root or SYSTEM every day, so whoever can change it can
+change what runs. For a scheduled job, install deb-sec-audit where only administrators
+can write, for example `sudo python3 -m venv /opt/deb-sec-audit` and
+`sudo /opt/deb-sec-audit/bin/pip install deb_sec_audit-*.whl` (the wheel from a GitHub
+Release) on Linux and macOS, or a
+Python installed for all users under `C:\Program Files` on Windows. The dry-run shows
+the program path before anything is installed.
 `--for linux|windows|macos` writes an installer for another computer instead; that one
 runs `deb-sec-audit` from the `PATH`.
 
@@ -460,7 +457,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git
+      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.0
       - run: deb-sec-audit scan --sarif-out deb-sec-audit.sarif
       - uses: github/codeql-action/upload-sarif@v4
         with:
@@ -591,13 +588,14 @@ sudo ./remediate.sh --apply
 | Mounts (`/proc/mounts`) | `/tmp` and `/dev/shm` are separate mounts with `nodev`, `nosuid` and `noexec` |
 | Network | `ss -tulnp`, or `/proc/net/{tcp,tcp6,udp,udp6}` with `/proc/<pid>/fd` owner lookup when `ss` is missing: protocol, bind address and port, owning process and PID, and public vs loopback exposure |
 | systemd | `NoNewPrivileges`, `ProtectSystem`, `ProtectHome`, `PrivateTmp` for active `ssh`/`sshd`, `nginx`, `apache2`/`httpd`, `postgresql`, `mysql`/`mysqld`/`mariadb`, `docker` and `redis-server`/`redis` units. Aliases are merged by unit `Id`, and each unit is classed `strict`, `partial` or `none`. |
-| Laptops and desktops | `disk.encryption`: `/`, a separate `/home` or `/var`, and every swap area are on dm-crypt (LUKS1/2, plain, BitLocker) or ZFS native encryption, through any LVM or RAID layers (`/proc/self/mountinfo`, `/sys/class/block/*/dm/uuid` and `slaves`); zram swap counts as encrypted. HIGH on laptops, MEDIUM on desktops. `boot.secureboot`: the `SecureBoot` EFI variable is 1 and the firmware is not in setup mode; legacy BIOS boot fails (MEDIUM). `desktop.screenlock`: GNOME, Cinnamon and MATE (`gsettings`) or KDE Plasma (`kscreenlockerrc`) lock after at most 15 minutes idle and ask for the password within 5 seconds (MEDIUM). `login.autologin`: no automatic or timed login in GDM, LightDM or SDDM, and no `agetty --autologin` console override (HIGH). |
+| Laptops and desktops | `disk.encryption`: `/`, a separate `/home` or `/var`, and every swap area are on dm-crypt (LUKS1/2, plain, BitLocker), ZFS native encryption or a ZFS pool on LUKS, through any LVM or RAID layers (`/proc/self/mountinfo`, `/sys/class/block/*/dm/uuid` and `slaves`); zram swap counts as encrypted. HIGH on laptops, MEDIUM on desktops. `boot.secureboot`: the `SecureBoot` EFI variable is 1 and the firmware is not in setup mode; legacy BIOS boot fails (MEDIUM). `desktop.screenlock`: GNOME, Cinnamon and MATE (`gsettings`) or KDE Plasma (`kscreenlockerrc`) lock after at most 15 minutes idle and ask for the password within 5 seconds (MEDIUM). `login.autologin`: no automatic or timed login in GDM, LightDM or SDDM, and no `agetty --autologin` (or `-a`) console override for a `getty@` or `autovt@` unit (HIGH). |
 
 **Which machines get the laptop controls.** The machine type is read from files and
 shown in the summary (`Machine:`) and the JSON report (`form_factor`):
 
 - **container:** `/.dockerenv`, `/run/.containerenv`, `container=` in PID 1's
-  environment, or an overlay root;
+  environment, or an overlay root whose lower layers are not visible (an overlay root
+  over a local disk, as on live sessions or `overlayroot`, is still a computer);
 - **WSL:** `microsoft` or `WSL` in the kernel release;
 - **virtual machine:** the CPU's `hypervisor` flag, or a hypervisor or cloud vendor in DMI;
 - otherwise the **DMI chassis type** says laptop, desktop or server, and a system battery
@@ -791,7 +789,7 @@ R_eff = min(10.0, S_base × W_net × W_sand × W_kern)
 
 The product is computed in exact decimal arithmetic, capped at 10.0 and rounded half-up
 to one decimal. Every finding includes `base_score`, `effective_score`, the
-`multipliers`, a `score_breakdown` such as `5.5 x 1.30 x 1.25 x 0.979 = 8.750 -> 8.7`,
+`multipliers`, a `score_breakdown` such as `5.5 x 1.30 x 1.25 x 0.979 = 8.7498125 -> 8.7`,
 and a `context_note`.
 
 The tier and the score are deliberately separate. The tier is a hard policy gate: an
@@ -807,17 +805,18 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v0.6.0
+      A U D I T   v1.0.0
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 0.6.0 ─────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 1.0.0 ──────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
-│ OSV ecosystem: Rocky Linux:9                                                           │
-│ CIS hardening score: 61.5%  (16 pass / 10 fail / 2 skipped)  Kernel CIS: 57%            │
-│ (W_kern 0.979)                                                                         │
+│ OSV ecosystem: Rocky Linux:9    Machine: virtual machine                               │
+│ CIS hardening score: 61.5%  (16 pass / 10 fail / 6 skipped)  Kernel CIS: 57% (W_kern   │
+│ 0.979)                                                                                 │
 │ Packages: 512 (512 source-resolved, 0 binary fallback)  Vulnerable: 23  Advisories: 61 │
-│ (C:0 H:7 M:41 L:13 ?:0)  Unique CVEs: 88  Cache: 0 hit / 214 miss                       │
+│ (C:0 H:7 M:41 L:13 ?:0)  Unique CVEs: 88  Exploited in the wild: 0  Cache: 0 hit / 214 │
+│ miss                                                                                   │
 ╰────────────────────────────────────────────────────────────────────────────────────────╯
                                    Hardening controls
 ┏━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━┳━━━━━━┳━━━━━━━━━━━━━┳━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━┓
@@ -848,7 +847,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 0.6.0 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 1.0.0 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
@@ -1015,7 +1014,8 @@ CI also:
 - **Linux laptop controls:**
   - Screen lock is read for GNOME, Cinnamon, MATE and KDE Plasma. Xfce, LXQt, Budgie,
     COSMIC and window managers are reported as `SKIP`.
-  - Disk encryption means dm-crypt below the filesystem, or ZFS native encryption.
+  - Disk encryption means dm-crypt below the filesystem, ZFS native encryption, or a
+    ZFS pool whose every device is on dm-crypt (`zpool list -v`).
     Home directories encrypted on their own (fscrypt, eCryptfs) do not count, because
     the rest of the disk stays readable.
   - A desktop whose firmware reports no chassis type and has no battery is `unknown`,
@@ -1051,7 +1051,10 @@ CI also:
   [SECURITY.md](SECURITY.md).
 - Contributions and real-world results are welcome: see
   [CONTRIBUTING.md](CONTRIBUTING.md).
-- How releases are built, signed and published: [docs/RELEASING.md](docs/RELEASING.md).
+- Downloads, checksums and release notes: the
+  [Releases page](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases). How
+  to check a download is under [Installation](#installation); every change is listed
+  in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

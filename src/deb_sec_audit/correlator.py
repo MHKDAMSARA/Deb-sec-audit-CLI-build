@@ -253,9 +253,16 @@ class CorrelatedRisk:
 
     @property
     def score_breakdown(self) -> str:
-        """Human-checkable arithmetic, e.g. ``5.5 x 1.30 x 1.25 x 1.150 = 10.3 -> 10.0``."""
+        """Human-checkable arithmetic, e.g. ``5.5 x 1.30 x 1.25 x 0.979 = 8.7498125 -> 8.7``.
+
+        The product is exact (the factors have at most three decimals), so rounding it
+        half-up to one decimal gives the score shown. A rounded product (``8.750``)
+        would round to a different score than the one reported.
+        """
         product = _dec(self.base_score) * _dec(self.w_net) * _dec(self.w_sand) * _dec(self.w_kern)
-        raw = product.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        raw = format(product, "f")
+        if "." in raw:
+            raw = raw.rstrip("0").rstrip(".")
         capped = " (capped at 10.0)" if product > 10 else ""
         return (
             f"{self.base_score:.1f} x {self.w_net:.2f} x {self.w_sand:.2f} x {self.w_kern:.3f} "

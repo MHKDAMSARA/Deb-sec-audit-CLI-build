@@ -29,6 +29,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from deb_sec_audit import __version__
+from deb_sec_audit._utils import one_line
 from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import (
     APT_UNATTENDED_KEY,
@@ -150,7 +151,9 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
     ]
     for ctl in ctls:
         actual = next(c.actual for c in failed if c.control_id == f"sysctl.{ctl.key}")
-        lines.append(f"#   {ctl.key}: current={actual} expected={ctl.expected}  ({ctl.title})")
+        lines.append(
+            f"#   {ctl.key}: current={one_line(actual)} expected={ctl.expected}  ({ctl.title})"
+        )
     if any(c.key == "net.ipv4.ip_forward" for c in ctls):
         lines.append(
             "# WARNING: disabling ip_forward breaks routers, VPN gateways and container NAT "
@@ -261,9 +264,9 @@ def _apt_section(failed: Sequence[CheckResult]) -> list[str]:
         "# ==============================================================================",
     ]
     for check in apt:
-        lines.append(f"#   {check.control_id}: current={check.actual} expected={check.expected}")
+        lines.append(_current_line(check))
         if check.evidence:
-            lines.append(f"#     evidence: {check.evidence}")
+            lines.append(f"#     evidence: {one_line(check.evidence)}")
     lines.append(
         f"# The drop-in sorts after the other apt.conf.d parts, so its values win "
         f"(APT keeps the last value). It does not touch {APT_DROPIN.rsplit('/', 1)[0]}/"
@@ -293,7 +296,7 @@ def _dnf_section(failed: Sequence[CheckResult]) -> list[str]:
         "# ==============================================================================",
     ]
     for check in dnf:
-        lines.append(f"#   {check.control_id}: current={check.actual}")
+        lines.append(f"#   {check.control_id}: current={one_line(check.actual)}")
     dnf5_body = "[commands]\\napply_updates = yes\\nupgrade_type = security"
     sed_expr = (
         "-e 's/^[[:space:]]*apply_updates[[:space:]]*=.*/apply_updates = yes/' "
@@ -317,6 +320,24 @@ def _dnf_section(failed: Sequence[CheckResult]) -> list[str]:
     return lines
 
 
+def _current_line(check: CheckResult) -> str:
+    actual, expected = one_line(check.actual), one_line(check.expected)
+    return f"#   {check.control_id}: current={actual} expected={expected}"
+
+
+def _manual_comments(checks: Sequence[CheckResult]) -> list[str]:
+    """Comment lines for findings left to a person; each value stays on its line."""
+    lines = []
+    for check in checks:
+        lines.append(f"# [{check.control_id}] {one_line(check.title)}")
+        lines.append(
+            f"#     current: {one_line(check.actual)}  expected: {one_line(check.expected)}"
+        )
+        if check.remediation:
+            lines.append(f"#     suggestion: {one_line(check.remediation)}")
+    return lines
+
+
 def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str]) -> list[str]:
     manual = [
         c for c in failed if c.category in MANUAL_CATEGORIES or c.control_id in MANUAL_CONTROLS
@@ -329,13 +350,9 @@ def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str
         "# Manual review required (not applied automatically)",
         "# ==============================================================================",
     ]
-    for check in manual:
-        lines.append(f"# [{check.control_id}] {check.title}")
-        lines.append(f"#     current: {check.actual}  expected: {check.expected}")
-        if check.remediation:
-            lines.append(f"#     suggestion: {check.remediation}")
+    lines += _manual_comments(manual)
     for path in unexpected_suid:
-        lines.append(f"#     unexpected SUID/SGID: {path}")
+        lines.append(f"#     unexpected SUID/SGID: {one_line(path)}")
     return lines
 
 
@@ -368,7 +385,7 @@ def _mac_banner(title: str, checks: Sequence[CheckResult], handled: set[str]) ->
     lines = ["", _RULE, f"# {title}", _RULE]
     for check in checks:
         handled.add(check.control_id)
-        lines.append(f"#   {check.control_id}: current={check.actual} expected={check.expected}")
+        lines.append(_current_line(check))
     return lines
 
 
@@ -443,11 +460,7 @@ def _macos_sections(
     if manual or updates:
         lines += ["", _RULE, "# Manual review required (not applied automatically)", _RULE]
         lines += updates
-        for check in manual:
-            lines.append(f"# [{check.control_id}] {check.title}")
-            lines.append(f"#     current: {check.actual}  expected: {check.expected}")
-            if check.remediation:
-                lines.append(f"#     suggestion: {check.remediation}")
+        lines += _manual_comments(manual)
     return lines
 
 

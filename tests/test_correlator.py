@@ -6,6 +6,7 @@ from deb_sec_audit.correlator import (
     FORMULA,
     W_NET,
     W_SAND,
+    CorrelatedRisk,
     correlate,
     escalate,
     kernel_weight,
@@ -206,11 +207,26 @@ def test_reff_public_unsandboxed_daemon_is_capped() -> None:
     assert risk.sandbox_level == "none"
     assert risk.effective_score == 10.0  # 10.278125 capped
     assert risk.effective_risk == "CRITICAL"
-    assert risk.score_breakdown == "5.5 x 1.30 x 1.25 x 1.150 = 10.278 (capped at 10.0) -> 10.0"
+    assert risk.score_breakdown == "5.5 x 1.30 x 1.25 x 1.150 = 10.278125 (capped at 10.0) -> 10.0"
     assert "capped at 10.0" in risk.context_note
     data = risk.to_dict()
     assert data["multipliers"] == {"W_net": 1.3, "W_sand": 1.25, "W_kern": 1.15}
     assert (data["base_score"], data["effective_score"]) == (5.5, 10.0)
+
+
+def test_breakdown_shows_the_exact_product_behind_the_score() -> None:
+    """``8.750 -> 8.7`` looked like a rounding mistake; the exact product explains it."""
+    weights = (5.5, 1.30, 1.25, kernel_weight(4 / 7))
+    risk = CorrelatedRisk(
+        *("openssh-server", "1", "openssh", "MEDIUM", "CRITICAL", "public", False, None),
+        *((), (), (), ""),
+        base_score=weights[0],
+        effective_score=risk_score(*weights),
+        w_net=weights[1],
+        w_sand=weights[2],
+        w_kern=weights[3],
+    )
+    assert risk.score_breakdown == "5.5 x 1.30 x 1.25 x 0.979 = 8.7498125 -> 8.7"
 
 
 def test_reff_loopback_strict_sandbox() -> None:

@@ -22,6 +22,7 @@ from typing import Any
 
 import httpx
 
+from deb_sec_audit._utils import one_line
 from deb_sec_audit.cve_scanner import (
     SEVERITY_ORDER,
     CVEScanResult,
@@ -104,7 +105,7 @@ def slim_feed(data: dict[str, Any]) -> list[dict[str, Any]]:
             exploited = set(rel.get("ActivelyExploitedCVEs") or [])
             releases.append(
                 {
-                    "name": str(rel.get("UpdateName") or f"macOS {rel.get('ProductVersion')}"),
+                    "name": one_line(rel.get("UpdateName") or f"macOS {rel.get('ProductVersion')}"),
                     "version": str(rel.get("ProductVersion")),
                     "date": str(rel.get("ReleaseDate") or "")[:10],
                     "url": str(rel.get("SecurityInfo") or ""),
@@ -114,17 +115,19 @@ def slim_feed(data: dict[str, Any]) -> list[dict[str, Any]]:
                     },
                 }
             )
-        latest_key = version_key(str(latest.get("ProductVersion") or ""))
+        latest_version = str(latest.get("ProductVersion") or "")
+        latest_key = version_key(latest_version)
         if latest_key is None and releases:
-            latest_key = version_key(releases[0]["version"])
+            latest_version = releases[0]["version"]
+            latest_key = version_key(latest_version)
         if latest_key is None:
             continue
         out.append(
             {
-                "name": str(entry.get("OSVersion") or f"macOS {latest_key[0][0]}"),
+                "name": one_line(entry.get("OSVersion") or f"macOS {latest_key[0][0]}"),
                 "major": latest_key[0][0],
                 "latest": {
-                    "version": str(latest.get("ProductVersion") or releases[0]["version"]),
+                    "version": latest_version,
                     "build": str(latest.get("Build") or ""),
                     "date": str(latest.get("ReleaseDate") or "")[:10],
                 },

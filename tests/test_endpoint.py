@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import ClassVar
@@ -12,6 +13,7 @@ from conftest import FakeRunner, ok, write_tree
 from deb_sec_audit._utils import CommandResult
 from deb_sec_audit.endpoint import (
     CONTAINER,
+    DEFAULT_ROOT,
     DESKTOP,
     EFI_GLOBAL,
     GSETTINGS_DESKTOPS,
@@ -263,15 +265,81 @@ def test_integrity_and_verity_layers_are_not_encryption(tmp_path: Path) -> None:
     assert devices.crypt_kind("dm-1") == "BITLK"
 
 
+ZFS_GET = ("zfs", "get", "-H", "-o", "value", "encryption", "rpool/ROOT/ubuntu_abc123")
+ZPOOL_LIST = ("zpool", "list", "-v", "-H", "-P", "-L", "rpool")
+
+
+def zpool_listing(*devices: str) -> str:
+    """``zpool list -v -H -P -L`` output: the pool, then one indented line per device."""
+    rows = "".join(f"\t{d}\t952G\t412G\t540G\t-\t-\t8%\t43.2%\t-\tONLINE\n" for d in devices)
+    return "rpool\t952G\t412G\t540G\t-\t-\t8%\t43%\t1.00x\tONLINE\t-\n" + rows
+
+
 def test_zfs_native_encryption(tmp_path: Path) -> None:
     mounts = mountinfo(("0:45", "/", "zfs", "rpool/ROOT/ubuntu_abc123"))
-    get = ("zfs", "get", "-H", "-o", "value", "encryption", "rpool/ROOT/ubuntu_abc123")
-    on = FakeRunner({get: ok("aes-256-gcm\n")})
+    on = FakeRunner({ZFS_GET: ok("aes-256-gcm\n")})
     assert disk(tmp_path, mounts, runner=on)[:2] == (PASS, "on: / (ZFS aes-256-gcm)")
-    off = FakeRunner({get: ok("off\n")})
-    assert disk(tmp_path, mounts, runner=off)[0] == FAIL
+    block(tmp_path / "sys", "nvme0n1p3", "259:3")
+    off = FakeRunner({ZFS_GET: ok("off\n"), ZPOOL_LIST: ok(zpool_listing("/dev/nvme0n1p3"))})
+    status, actual, evidence, _ = disk(tmp_path, mounts, runner=off)
+    assert (status, actual) == (FAIL, "not encrypted: /")
+    assert "ZFS pool rpool (zfs get encryption rpool/ROOT/ubuntu_abc123: off) → nvme0n1p3" in (
+        evidence
+    )
     status, *_ = disk(tmp_path, mounts, runner=FakeRunner({}))
     assert status == SKIP
+    no_pool = FakeRunner({ZFS_GET: ok("off\n")})  # zpool missing: cannot be decided
+    assert disk(tmp_path, mounts, runner=no_pool)[0] == SKIP
+
+
+def test_zfs_pool_on_luks_counts_as_encrypted(tmp_path: Path) -> None:
+    # Native encryption off, but every device of the pool is a LUKS2 volume.
+    sys_root = tmp_path / "sys"
+    for n, (part, dm) in enumerate((("nvme0n1p3", "dm-0"), ("nvme1n1p3", "dm-1"))):
+        block(sys_root, part, f"259:{3 + n}")
+        uuid = f"CRYPT-LUKS2-{n}-crypt{n}"
+        block(sys_root, dm, f"253:{n}", uuid=uuid, dm_name=f"crypt{n}", slaves=[part])
+    mounts = mountinfo(("0:45", "/", "zfs", "rpool/ROOT/ubuntu_abc123"))
+    mirror = "\tmirror-0\t952G\t412G\t540G\t-\t-\t8%\t43.2%\t-\tONLINE\n"
+    listing = zpool_listing("/dev/dm-0", "/dev/dm-1").replace("\n", "\n" + mirror, 1)
+    runner = FakeRunner({ZFS_GET: ok("off\n"), ZPOOL_LIST: ok(listing)})
+    status, actual, evidence, _ = disk(tmp_path, mounts, runner=runner)
+    assert (status, actual) == (PASS, "on: / (LUKS2)")
+    assert "→ dm-0 [LUKS2] + dm-1 [LUKS2]" in evidence
+    block(sys_root, "sdb1", "8:17")  # a third, plain device added to the pool
+    listing = zpool_listing("/dev/dm-0", "/dev/dm-1", "/dev/sdb1")
+    runner = FakeRunner({ZFS_GET: ok("off\n"), ZPOOL_LIST: ok(listing)})
+    assert disk(tmp_path, mounts, runner=runner)[0] == FAIL
+
+
+def overlay_root(lowerdir: str) -> str:
+    return (
+        f"30 1 0:52 / / rw,relatime shared:1 - overlay overlay "
+        f"rw,lowerdir={lowerdir},upperdir=/media/root-rw/overlay,workdir=/media/root-rw/work\n"
+    )
+
+
+def test_overlayroot_laptop_is_not_a_container_and_follows_its_lower_disk(
+    tmp_path: Path,
+) -> None:
+    # overlayroot (and Raspberry Pi OS's overlay file system): / is an overlay over the
+    # real root, mounted read-only at /media/root-ro.
+    lvm_on_luks(tmp_path / "sys")
+    lower = mountinfo(("253:1", "/media/root-ro", "ext4", "/dev/mapper/ubuntu--vg-ubuntu--lv"))
+    mounts = lower + overlay_root("/media/root-ro")
+    form = form_of(tmp_path, {"class/dmi/id/chassis_type": "10\n"}, {"self/mountinfo": mounts})
+    assert form.kind == LAPTOP
+    assert disk(tmp_path, mounts)[:2] == (PASS, "on: / (LUKS2)")
+
+
+def test_live_session_is_not_a_container_but_docker_is(tmp_path: Path) -> None:
+    chassis = {"class/dmi/id/chassis_type": "10\n"}
+    live = tmp_path / "live"
+    (live / "run/live/rootfs/filesystem.squashfs").mkdir(parents=True)
+    mounts = overlay_root("/run/live/rootfs/filesystem.squashfs/")
+    assert form_of(live, chassis, {"self/mountinfo": mounts}).kind == LAPTOP
+    docker = overlay_root("/var/lib/docker/overlay2/l/ABCDEF:/var/lib/docker/overlay2/l/GHIJK")
+    assert form_of(tmp_path / "docker", chassis, {"self/mountinfo": docker}).kind == CONTAINER
 
 
 def test_encryption_is_skipped_off_laptops_and_desktops(tmp_path: Path) -> None:
@@ -445,6 +513,53 @@ def test_whose_settings_are_read(tmp_path: Path) -> None:
     assert [u.name for u in desktop_users(root, Identity(0, "root", "bob"))] == ["bob"]
     every = desktop_users(root, Identity(0, "root", None))  # the daily job
     assert [(u.name, u.is_self) for u in every] == [("alice", False), ("bob", False)]
+    # Not in this root's /etc/passwd, and the system's user database is not consulted
+    # for a root other than "/": nobody to read, rather than a guessed home directory.
+    assert desktop_users(root, Identity(0, "root", "jdoe")) == []
+
+
+def test_directory_users_come_from_the_system_user_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An SSSD/LDAP user runs `sudo deb-sec-audit scan`: not in /etc/passwd, but known to
+    # NSS (pwd.getpwnam), which gives the real home directory.
+    class Entry:
+        pw_name, pw_uid, pw_dir = "jdoe", 1234567, "/home/EXAMPLE/jdoe"
+
+    class FakePwd:
+        @staticmethod
+        def getpwnam(name: str) -> Entry:
+            if name != "jdoe":
+                raise KeyError(name)
+            return Entry()
+
+        @staticmethod
+        def getpwuid(uid: int) -> Entry:
+            if uid != Entry.pw_uid:
+                raise KeyError(uid)
+            return Entry()
+
+    monkeypatch.setitem(sys.modules, "pwd", FakePwd)
+    jdoe = DesktopUser("jdoe", 1234567, "/home/EXAMPLE/jdoe", False)
+    assert desktop_users(DEFAULT_ROOT, Identity(0, "root", "jdoe")) == [jdoe]
+    assert desktop_users(DEFAULT_ROOT, Identity(1234567, "jdoe", None)) == [
+        DesktopUser("jdoe", 1234567, "/home/EXAMPLE/jdoe", True)
+    ]
+
+
+def test_a_user_whose_settings_cannot_be_read_is_reported(tmp_path: Path) -> None:
+    root = desktop_root(tmp_path, "/usr/bin/gnome-shell")
+    gsettings = GSettings()
+
+    def runner(args: Sequence[str]) -> CommandResult | None:
+        if "bob" in args:  # e.g. bob's home is an encrypted volume that is not mounted
+            return CommandResult(1, "", "dconf: unable to open the user database\n")
+        return gsettings(args)
+
+    result = check_screen_lock(root, runner, Identity(0, "root", None))
+    assert result.status == PASS  # what could be read passes...
+    assert result.actual == "GNOME (alice): locks after 5 min idle; could not read GNOME (bob)"
+    assert "not read: GNOME (bob)" in result.evidence  # ...and the gap is visible
 
 
 def test_root_reads_each_users_settings_as_that_user(tmp_path: Path) -> None:
@@ -527,6 +642,22 @@ def test_lightdm_and_sddm_later_files_win(tmp_path: Path) -> None:
     write_tree(root, {"etc/lightdm/lightdm.conf": "[SeatDefaults]\n"})
     assert check_autologin(root).actual == "on: LightDM [Seat:*] as alice"
 
+    # [SeatDefaults] is the old name of [Seat:*], so a later [Seat:*] overrides it...
+    write_tree(
+        root,
+        {
+            "usr/share/lightdm/lightdm.conf.d/50-vendor.conf": "[SeatDefaults]\nautologin-user=a\n",
+            "etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=\n",
+        },
+    )
+    assert check_autologin(root).status == PASS
+    # ...and the first seat's own section overrides [Seat:*] for that seat.
+    write_tree(
+        root,
+        {"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=a\n[Seat:seat0]\nautologin-user=\n"},
+    )
+    assert check_autologin(root).status == PASS
+
     sddm = write_tree(
         tmp_path / "sddm",
         {"usr/bin/sddm": "", "etc/sddm.conf.d/kde_settings.conf": "[Autologin]\nUser=bob\n"},
@@ -545,6 +676,46 @@ def test_console_autologin_counts_without_a_login_manager(tmp_path: Path) -> Non
     result = check_autologin(tmp_path)
     assert (result.status, result.actual) == (FAIL, "on: console (getty@tty1.service.d) as root")
     assert result.line == 3
+
+
+@pytest.mark.parametrize(
+    ("unit", "exec_start", "user"),
+    [
+        ("getty@tty1.service.d", "-/sbin/agetty --autologin=kiosk --noclear %I $TERM", "kiosk"),
+        ("getty@tty1.service.d", "-/sbin/agetty -a alice --noclear %I $TERM", "alice"),
+        ("getty@tty1.service.d", "-/sbin/agetty -aalice %I $TERM", "alice"),
+        ("autovt@tty2.service.d", "-/sbin/agetty --autologin bob %I $TERM", "bob"),
+    ],
+)
+def test_every_spelling_of_console_autologin_is_found(
+    tmp_path: Path, unit: str, exec_start: str, user: str
+) -> None:
+    override = f"[Service]\nExecStart=\nExecStart={exec_start}\n"
+    write_tree(tmp_path, {f"etc/systemd/system/{unit}/autologin.conf": override})
+    result = check_autologin(tmp_path)
+    assert (result.status, result.actual) == (FAIL, f"on: console ({unit}) as {user}")
+
+
+def test_noclear_alone_is_not_autologin(tmp_path: Path) -> None:
+    override = "[Service]\nExecStart=\nExecStart=-/sbin/agetty -o '-p -- \\\\u' --noclear - $TERM\n"
+    write_tree(tmp_path, {"etc/systemd/system/getty@tty1.service.d/noclear.conf": override})
+    assert check_autologin(tmp_path).status == SKIP  # nothing found, no login manager
+
+
+def test_gdm_reads_only_the_file_its_package_ships(tmp_path: Path) -> None:
+    # Debian's gdm3 reads daemon.conf; a custom.conf left over from elsewhere is ignored.
+    root = write_tree(
+        tmp_path,
+        {
+            "usr/sbin/gdm3": "",
+            "etc/gdm3/custom.conf": GDM_AUTOLOGIN,
+            "etc/gdm3/daemon.conf": "[daemon]\nAutomaticLoginEnable=false\n",
+            "var/lib/dpkg/info/gdm3.conffiles": "/etc/gdm3/daemon.conf\n/etc/gdm3/Xsession\n",
+        },
+    )
+    assert check_autologin(root).status == PASS
+    write_tree(root, {"var/lib/dpkg/info/gdm3.conffiles": "/etc/gdm3/custom.conf\n"})  # Ubuntu
+    assert check_autologin(root).actual == "on: GDM automatic login as alice"
 
 
 # --------------------------------------------------------------------------------------

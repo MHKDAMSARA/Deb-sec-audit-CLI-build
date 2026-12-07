@@ -37,9 +37,10 @@ real network access is blocked, so tests are fast and repeatable.
 
 1. Add or update tests. HTTP is mocked with `httpx.MockTransport` (see
    `tests/test_os_cve.py` and `tests/test_cve_cache.py`).
-2. Run `make lint` and `make test`.
-3. Add a line under a new version heading in `CHANGELOG.md`.
-4. Explain in the pull request what you tested, and on which OS.
+2. Run `make lint` and `make test`. Without make: `python -m ruff check .`,
+   `python -m ruff format --check .` and `python -m pytest`.
+3. Explain in the pull request what you changed, what you tested, and on which OS.
+   `CHANGELOG.md` is updated when the next bug-fix release is made.
 
 ## Sharing real-world results
 

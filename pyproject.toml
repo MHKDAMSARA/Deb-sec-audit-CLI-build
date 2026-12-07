@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deb-sec-audit"
-version = "0.7.0"
+version = "1.0.0"
 description = "Deterministic host security auditor for Linux (Debian, Ubuntu, RHEL, Rocky, AlmaLinux, SUSE, Alpine and more), Windows and macOS: CIS-style hardening checks, distro-aware OSV CVE scanner plus Windows (Microsoft Security Update Guide) and macOS (SOFA) OS CVE scanning, host risk correlator, SARIF exporter, drift detector and dry-run remediation."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -18,7 +18,7 @@ keywords = [
     "msrc", "patch-tuesday", "cisa-kev",
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: System Administrators",
     "Operating System :: POSIX :: Linux",
@@ -43,7 +43,6 @@ Homepage = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build"
 Repository = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git"
 Issues = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/issues"
 Changelog = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/blob/main/CHANGELOG.md"
-"Real-world testing" = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/blob/main/docs/REAL_WORLD_TESTING.md"
 Security = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/security/policy"
 
 [project.optional-dependencies]

@@ -21,6 +21,7 @@ from deb_sec_audit._utils import CommandResult
 from deb_sec_audit.cli import app
 from deb_sec_audit.hardening import HardeningReport
 from deb_sec_audit.monitor import RunSummary, log_to_os, record_run, rotate
+from deb_sec_audit.remediate_windows import PROTECT_FOLDER, generate_powershell_script
 from deb_sec_audit.schedule import (
     LAUNCHD_LABEL,
     UNIT,
@@ -136,6 +137,52 @@ def test_rotation_keeps_the_newest_runs(tmp_path: Path) -> None:
     assert rotate(state / "reports", 1) == ["20261204T030000Z"]
 
 
+def test_rotation_deletes_only_the_files_of_old_runs(tmp_path: Path) -> None:
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    names = [
+        "20261201T030000Z.json",
+        "20261201T030000Z.drift.json",
+        "20261201T030000Z.bak",
+        "20261202T030000Z.json",
+        "notes.json",
+        "keep-me.txt",
+    ]
+    for name in names:
+        (reports / name).write_text("x", encoding="utf-8")
+    outside = tmp_path / "precious.html"
+    outside.write_text("keep", encoding="utf-8")
+    if sys.platform != "win32":  # creating symbolic links needs a privilege on Windows
+        (reports / "20261201T030000Z.html").symlink_to(outside)
+    assert rotate(reports, 1) == ["20261201T030000Z"]
+    left = sorted(p.name for p in reports.iterdir() if p.name != "20261201T030000Z.html")
+    assert left == ["20261201T030000Z.bak", "20261202T030000Z.json", "keep-me.txt", "notes.json"]
+    assert outside.read_text(encoding="utf-8") == "keep"
+
+
+def _directory_link(link: Path, target: Path) -> None:
+    """A junction on Windows (no privilege needed), a symbolic link elsewhere."""
+    if sys.platform == "win32":
+        made = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False
+        )
+        assert made.returncode == 0, made.stdout + made.stderr
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def test_a_linked_reports_folder_is_refused(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "20200101T000000Z.json").write_text("precious", encoding="utf-8")
+    _directory_link(state / "reports", elsewhere)
+    with pytest.raises(OSError, match="link or junction"):
+        record_run(state, make_report("2026-12-01T03:00:00+00:00"), snapshot(), SARIF, "x")
+    assert [p.name for p in elsewhere.iterdir()] == ["20200101T000000Z.json"]
+
+
 def test_os_log_commands_and_failures() -> None:
     runner = FakeRunner({("logger",): ok(""), ("eventcreate",): ok("SUCCESS")})
     assert log_to_os(summary(), "linux", runner) is None
@@ -202,6 +249,12 @@ def test_windows_installer_and_argument_quoting() -> None:
     assert r"$Execute = 'C:\Program Files\Python\python.exe'" in script
     assert "--policy C:\\Policies\\org''s.toml" in script  # PowerShell doubles the quote
     assert "-UserId 'SYSTEM'" in script and "New-ScheduledTaskTrigger -Daily -At $At" in script
+    assert "function Protect-Folder" in script and "Protect-Folder $StateDir" in script
+    assert "Protect-Folder (Join-Path $StateDir 'reports')" in script
+    assert "WARNING: could not restrict" not in script  # a folder left open is an error
+    remediate = generate_powershell_script([])
+    assert "Protect-Folder ($ProgramData + '\\deb-sec-audit\\backups')" in remediate
+    assert "Protect-Folder $BackupDir" in remediate
     assert _windows_arguments(["a b", 'q"x', "end\\"]) == '"a b" "q\\"x" end\\'
     assert _windows_arguments(["tail\\ space\\"]) == '"tail\\ space\\\\"'
     with pytest.raises(ScheduleError):
@@ -274,6 +327,89 @@ def test_windows_installer_parses_and_dry_runs(tmp_path: Path) -> None:
     )
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert "DRY-RUN mode" in dry.stdout and "daily at 03:00 as SYSTEM" in dry.stdout
+
+
+def _protect(path: Path, tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    script = tmp_path / "protect.ps1"
+    script.write_text(
+        "param([string]$Path)\n"
+        "Set-StrictMode -Version 2.0\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "function Write-Log([string]$Message) { Write-Host $Message }\n"
+        f"{PROTECT_FOLDER}\n"
+        "Protect-Folder $Path\n"
+        "Write-Host 'protected'\n",
+        encoding="utf-8-sig",
+    )
+    assert _POWERSHELL is not None
+    options = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"]
+    return subprocess.run(
+        [_POWERSHELL, *options, "-File", str(script), str(path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def _access_sids(path: Path) -> str:
+    assert _POWERSHELL is not None
+    command = (
+        f"$acl = Get-Acl -LiteralPath '{path}'; "
+        "$sids = $acl.Access | ForEach-Object { "
+        "$_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value }; "
+        "($acl.AreAccessRulesProtected, (($sids | Sort-Object -Unique) -join ',')) -join ' '"
+    )
+    done = subprocess.run(
+        [_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return done.stdout.strip()
+
+
+@pytest.mark.skipif(sys.platform != "win32" or _POWERSHELL is None, reason="Windows only")
+def test_private_folders_are_locked_and_links_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "new" / "state"
+    done = _protect(folder, tmp_path)
+    try:
+        assert done.returncode == 0 and "protected" in done.stdout, done.stdout + done.stderr
+        assert _access_sids(folder) == "True S-1-5-18,S-1-5-32-544"
+    finally:  # let this (possibly not elevated) user delete the test folder again
+        subprocess.run(
+            ["icacls", str(folder), "/reset"], capture_output=True, check=False, timeout=60
+        )
+
+    # Entries already on the folder itself (OWNER RIGHTS, Users) are removed too.
+    crowded = tmp_path / "crowded"
+    crowded.mkdir()
+    subprocess.run(
+        ["icacls", str(crowded), "/grant", "*S-1-3-4:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)R"],
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    try:
+        assert _protect(crowded, tmp_path).returncode == 0
+        assert _access_sids(crowded) == "True S-1-5-18,S-1-5-32-544"
+    finally:
+        subprocess.run(
+            ["icacls", str(crowded), "/reset"], capture_output=True, check=False, timeout=60
+        )
+
+    target = tmp_path / "target"
+    target.mkdir()
+    before = _access_sids(target)
+    _directory_link(tmp_path / "junction", target)
+    refused = _protect(tmp_path / "junction", tmp_path)
+    assert refused.returncode == 1 and "link or junction" in refused.stdout
+    assert _access_sids(target) == before  # nothing was changed through the link
+
+    (tmp_path / "file").write_text("x", encoding="utf-8")
+    not_a_folder = _protect(tmp_path / "file", tmp_path)
+    assert not_a_folder.returncode == 1 and "not a folder" in not_a_folder.stdout
 
 
 # --------------------------------------------------------------------------------------
