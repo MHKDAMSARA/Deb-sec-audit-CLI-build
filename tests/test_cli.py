@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -84,12 +85,14 @@ def test_bare_command_prints_help_without_banner_when_piped() -> None:
 def test_help_shows_no_value_for_flags_and_posix_defaults(args: list[str]) -> None:
     result = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
     assert result.exit_code == 0, result.output
-    assert "<bool>" not in result.output  # typer 0.29 shows it after every flag
+    # typer colours its help on GitHub Actions, and "--force" comes out as "-" + "-force".
+    text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "<bool>" not in text  # typer 0.29 shows it after every flag
     if args[0] == "scan":
-        assert "Alternate /proc tree" in result.output and "Alternate /sys tree" in result.output
-        assert "\\proc" not in result.output and "\\sys" not in result.output  # Windows Path
+        assert "Alternate /proc tree" in text and "Alternate /sys tree" in text
+        assert "\\proc" not in text and "\\sys" not in text  # a Windows Path
     if args[0] == "schedule":
-        assert "--force" in result.output
+        assert "--force" in text
 
 
 def test_scan_on_windows_runs_native_controls(

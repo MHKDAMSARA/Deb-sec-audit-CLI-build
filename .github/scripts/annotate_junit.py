@@ -27,6 +27,8 @@ def escape(text: str, *, property_value: bool = False) -> str:
 
 
 def main(path: str) -> None:
+    # Windows writes the ANSI code page to a pipe; a "│" in a failure must not crash this.
+    sys.stdout.reconfigure(errors="replace")  # type: ignore[union-attr]
     report = Path(path)
     if not report.is_file():
         print(f"::error title=pytest::no JUnit report at {path}: pytest stopped before writing it")
