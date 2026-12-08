@@ -669,6 +669,67 @@ def test_windows_installer_path_must_not_have_brackets(
     # An installer written for another computer is not run from this path.
     monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     assert runner.invoke(app, ["schedule", "--for", "windows"]).exit_code == 0
+    # ... but the path it shows for that computer must not have them either.
+    shown = Path("Project [2024]") / "install-schedule.ps1"
+    result = runner.invoke(app, ["schedule", "--for", "windows", "--out", str(shown)])
+    assert result.exit_code == 3, result.output
+    assert not (folder / "Project [2024]").exists()
+
+
+def test_windows_installer_path_must_not_have_a_cmd_variable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # cmd expands %NAME% even inside double quotes, so the pasted command could name
+    # another script; a single % is kept as it is.
+    monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
+    runner = CliRunner()
+    out = tmp_path / "Backup %DATE%" / "install-schedule.ps1"
+    result = runner.invoke(app, ["schedule", "--out", str(out)])
+    assert result.exit_code == 3, result.output
+    assert "variable" in " ".join(result.output.split())
+    assert not out.parent.exists()
+    fine = tmp_path / "50% off" / "install-schedule.ps1"
+    result = runner.invoke(app, ["schedule", "--out", str(fine)], env={"COLUMNS": "40"})
+    assert result.exit_code == 0, result.output
+    assert f'-File "{fine}" -Apply' in result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason='Windows file names cannot contain "')
+def test_windows_installer_path_from_another_system_must_not_have_a_double_quote(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["schedule", "--for", "windows", "--out", 'a"b c.ps1'])
+    assert result.exit_code == 3, result.output
+    assert not (tmp_path / 'a"b c.ps1').exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot delete the current folder")
+def test_schedule_for_windows_in_a_deleted_folder_fails_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    result = CliRunner().invoke(app, ["schedule", "--for", "windows"])
+    assert result.exit_code == 3, result.output
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows file names cannot end in \\")
+def test_printed_windows_command_keeps_a_final_backslash_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, ["schedule", "--for", "windows", "--out", "inst\\"])
+    assert result.exit_code == 0, result.output
+    review = "powershell -NoProfile -ExecutionPolicy Bypass -File inst\\"
+    assert f"  review:  {review}" in result.output.splitlines()
+    assert f"  install: {review} -Apply" in result.output.splitlines()
 
 
 def test_schedule_says_when_the_installer_name_is_a_folder(

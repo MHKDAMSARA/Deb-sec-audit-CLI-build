@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.2] - 2026-12-09
+
+A bug-fix release. The problems were found by a code review of the 1.0.1 changes. A
+security review of the same changes found no vulnerabilities.
+
+### Fixed
+
+- On Windows, `schedule` also stops with exit code 3 when the installer's full path
+  contains `%NAME%`, such as a folder called `Backup %DATE%`. cmd replaces it with a
+  variable even inside double quotes, so the printed command, pasted into cmd, could
+  name a different script. A single `%`, as in `50% off`, is fine.
+- `schedule --for windows` on Linux or macOS now checks the path it prints in the same
+  way: `[`, `]`, `%NAME%` or a `"` in it stop it with exit code 3, because the printed
+  command could run a different script on the Windows computer.
+- `schedule --for windows`, run in a folder that has been deleted, stops with exit
+  code 3 and a one-line message instead of a Python traceback.
+- A printed `review` or `install` command that ends in a backslash shows it once; it
+  was shown twice, which named a different file.
+- The notes at the top of `remediate.ps1` and `install-schedule.ps1`, and the README,
+  now say to go to the script's folder first (or to give its full path), because an
+  elevated PowerShell opens in another folder.
+- README: the exit-code table now says that a file path that names a folder is a usage
+  error (exit code 2), and the scheduling section says that an elevated PowerShell may
+  not see a mapped network drive.
+
 ## [1.0.1] - 2026-12-07
 
 A bug-fix release. The problems were found by installing the 1.0.0 release files on
@@ -24,7 +49,7 @@ Windows 11 and on Ubuntu (WSL) as a user would, and running the documented comma
   PowerShell's escape character, a backtick, so that command works in PowerShell only.
   On Windows the commands give the installer's full path, because `-Apply` runs in an
   elevated PowerShell, which opens in another folder. A path that starts with `-` or
-  `+` is shown as `./-name`, so that it is not read as an option. Each command stays
+  `+` is shown as `./-name` (`.\-name` on Windows), so that it is not read as an option. Each command stays
   on one line in a narrow terminal.
 - On Windows, `schedule` stops with exit code 3 when the installer's full path
   contains `[` or `]`. Windows PowerShell reads them as wildcards in a script path, so

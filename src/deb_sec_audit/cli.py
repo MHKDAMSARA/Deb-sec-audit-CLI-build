@@ -990,6 +990,23 @@ def _path_argument(path: Path, system: str) -> str:
     return text
 
 
+#: cmd replaces %NAME% with a variable in a pasted command, even inside double quotes.
+_CMD_VARIABLE = re.compile(r"%[^%]+%")
+
+
+def _windows_path_problem(shown: str) -> str | None:
+    """Why ``shown`` cannot go into the printed Windows commands, or None if it can."""
+    if "[" in shown or "]" in shown:
+        # powershell -File reads them as wildcards: "Project [2024]" can run the
+        # installer in "Project 2", and no quoting prevents that.
+        return "Windows PowerShell reads [ and ] in a script path as wildcards"
+    if _CMD_VARIABLE.search(shown):
+        return "cmd reads %NAME% in a pasted command as a variable, even inside quotes"
+    if '"' in shown:  # possible in a Linux or macOS path, never in a Windows one
+        return 'a command cannot keep a " in a Windows path'
+    return None
+
+
 def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newline: str) -> None:
     """Write ``path``; exit 3 if it exists (unless ``force``) or cannot be written."""
     # A path is escaped with the text after it, because escape() doubles a final "\".
@@ -1187,22 +1204,19 @@ def schedule(
     path = out_path or Path(name)
     # An installer may have been reviewed or edited before it runs as root or SYSTEM.
     if system == "windows":
-        full = os.path.abspath(path)
-        if here and ("[" in full or "]" in full):
-            # powershell -File reads them as wildcards: "Project [2024]" can run the
-            # installer in "Project 2", and no quoting prevents that.
-            reason = (
-                "Windows PowerShell reads [ and ] in a script path as wildcards, so it could "
-                "run another script. Use --out with a path without them."
-            )
+        # -Apply runs in an elevated PowerShell, which opens in another folder, so the
+        # commands give the full path (an installer for another computer: as given).
+        shown = os.path.abspath(path) if here else _path_argument(path, system)
+        problem = _windows_path_problem(shown)
+        if problem:
+            reason = f"{problem}, so the printed command could run another script."
             err.print(
-                f"[bold red]{escape(f'Cannot use {full}:')}[/] {escape(reason)}", soft_wrap=True
+                f"[bold red]{escape(f'Cannot use {shown}:')}[/] {escape(reason)}"
+                " Use --out with another path.",
+                soft_wrap=True,
             )
             raise typer.Exit(EXIT_ERROR)
         _write_new_file(path, script, force=force, encoding="utf-8-sig", newline="\r\n")
-        # -Apply runs in an elevated PowerShell, which opens in another folder, so the
-        # commands give the full path (an installer for another computer: as given).
-        shown = full if here else _path_argument(path, system)
         review = _command_line(
             system, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shown
         )
@@ -1211,13 +1225,15 @@ def schedule(
         _write_new_file(path, script, force=force, encoding="utf-8", newline="\n")
         review = _command_line(system, "bash", _path_argument(path, system))  # no root needed
         install = f"sudo {review} --apply"
-    # One unwrapped line each, so that the commands can be copied as they are.
+    # One unwrapped line each, printed as plain text, so that the commands can be copied
+    # as they are (escape() would double a final backslash).
     out.print(
-        escape(f"Schedule installer written to {path}. It is dry-run by default:"),
+        f"Schedule installer written to {path}. It is dry-run by default:",
+        markup=False,
         soft_wrap=True,
     )
-    out.print(escape(f"  review:  {review}"), soft_wrap=True)
-    out.print(escape(f"  install: {install}"), soft_wrap=True)
+    out.print(f"  review:  {review}", markup=False, soft_wrap=True)
+    out.print(f"  install: {install}", markup=False, soft_wrap=True)
 
 
 if __name__ == "__main__":  # pragma: no cover

@@ -273,6 +273,9 @@ def windows_script(argv: Sequence[str], hour: int, minute: int, state_dir: str) 
 
     Runs `deb-sec-audit monitor` every day at {hour:02d}:{minute:02d} as SYSTEM (Task Scheduler).
     SAFE BY DEFAULT: without options this script only prints what it would install.
+    Run it with -Apply or -Remove from an elevated PowerShell. That opens in another
+    folder, so first go to the folder of this script (cd), or give its full path after
+    -File, as the command that deb-sec-audit printed does:
 
         powershell -NoProfile -ExecutionPolicy Bypass -File .\\install-schedule.ps1 -Apply
         powershell -NoProfile -ExecutionPolicy Bypass -File .\\install-schedule.ps1 -Remove
