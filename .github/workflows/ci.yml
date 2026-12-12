@@ -130,6 +130,15 @@ jobs:
           assert report["form_factor"] == "virtual machine"
           EOF
 
+      # Last step: it changes the runner (kernel settings, sshd, APT), which is thrown away.
+      - name: Apply the remediation on this throwaway runner, then re-scan (elevated)
+        if: matrix.python-version == '3.12'
+        run: |
+          deb-sec-audit scan --skip-cve --json --remediate-out remediate-apply.sh > before.json
+          sudo bash ./remediate-apply.sh --apply
+          deb-sec-audit scan --skip-cve --json > after.json
+          python .github/scripts/check_native_report.py compare before.json after.json remediate-apply.sh
+
   native:
     name: ${{ matrix.os }} / Python 3.12 (native host checks)
     runs-on: ${{ matrix.os }}

@@ -20,7 +20,7 @@ import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, NoReturn
 
 import typer
 from rich.console import Console
@@ -990,12 +990,18 @@ def _path_argument(path: Path, system: str) -> str:
     return text
 
 
-#: cmd replaces %NAME% with a variable in a pasted command, even inside double quotes.
-_CMD_VARIABLE = re.compile(r"%[^%]+%")
+#: cmd replaces %NAME% (also %NAME:~0,5% and %NAME:a=b%) with a variable in a pasted
+#: command, even inside double quotes; Task Scheduler does the same in a task's command.
+#: Variable names start with a letter or _, so "10% - 20%" or "50%,20%" are kept as text.
+_CMD_VARIABLE = re.compile(r"%[A-Za-z_][^%\s:]*(?::[^%]*)?%")
+#: A line break or another control character cannot be shown in a command to paste.
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _windows_path_problem(shown: str) -> str | None:
     """Why ``shown`` cannot go into the printed Windows commands, or None if it can."""
+    if _CONTROL_CHARACTER.search(shown):
+        return "a line break or another control character cannot be shown in a command"
     if "[" in shown or "]" in shown:
         # powershell -File reads them as wildcards: "Project [2024]" can run the
         # installer in "Project 2", and no quoting prevents that.
@@ -1004,7 +1010,26 @@ def _windows_path_problem(shown: str) -> str | None:
         return "cmd reads %NAME% in a pasted command as a variable, even inside quotes"
     if '"' in shown:  # possible in a Linux or macOS path, never in a Windows one
         return 'a command cannot keep a " in a Windows path'
+    if shown.endswith("\\") and not _PLAIN_ARGUMENT.fullmatch(shown):
+        # Windows reads \" as a quote that is part of the text, not as the closing one.
+        return 'a final \\ in a quoted path would hide the closing "'
     return None
+
+
+def _is_full_path(text: str, system: str) -> bool:
+    """Whether ``text`` is an absolute path on ``system`` (a drive or a UNC share on Windows)."""
+    if system == "windows":
+        return re.match(r"[A-Za-z]:[\\/]|[\\/]{2}[^\\/]", text) is not None
+    return text.startswith("/")
+
+
+def _refuse_path(shown: str, reason: str) -> NoReturn:
+    """Exit 3: ``shown`` cannot be used, because of ``reason`` (a full sentence)."""
+    err.print(
+        f"[bold red]{escape(f'Cannot use {shown}:')}[/] {escape(reason)}",
+        soft_wrap=True,
+    )
+    raise typer.Exit(EXIT_ERROR)
 
 
 def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newline: str) -> None:
@@ -1039,9 +1064,16 @@ def init_policy(
     """Write a commented policy template: thresholds, switched-off controls, waivers."""
     _write_new_file(path, TEMPLATE, force=force, encoding="utf-8", newline="\n")
     system = current_system()
-    run = _command_line(system, "deb-sec-audit", "scan", "--policy", _path_argument(path, system))
+    shown = _path_argument(path, system)
+    run = _command_line(system, "deb-sec-audit", "scan", "--policy", shown)
     out.print(escape(f"Policy template written to {path}. Edit it, then run:"), soft_wrap=True)
     out.print(escape(f"  {run}"), soft_wrap=True)
+    if system == "windows" and _CMD_VARIABLE.search(shown):
+        out.print(
+            "  (in PowerShell: cmd would read %NAME% in this path as a variable)",
+            markup=False,
+            soft_wrap=True,
+        )
 
 
 @app.command()
@@ -1187,12 +1219,37 @@ def schedule(
     if policy_file is not None:
         _load_policy(policy_file)  # refuse to schedule a broken policy
     here = target is None or system == current_system()
+    if here and system == "windows" and sys.platform in ("cygwin", "msys"):
+        err.print(
+            "[bold red]Task Scheduler cannot run this Cygwin or MSYS2 Python.[/] Run "
+            "schedule with a Windows Python (python.org or the Microsoft Store).",
+            soft_wrap=True,
+        )
+        raise typer.Exit(EXIT_ERROR)
     # The job must find this exact installation, so use this interpreter when possible.
     program = [sys.executable, "-m", "deb_sec_audit"] if here else ["deb-sec-audit"]
-    policy = str(policy_file.resolve()) if policy_file is not None and here else None
-    if policy_file is not None and not here:
-        policy = str(policy_file)
+    # The job does not start in this folder (systemd: /, Task Scheduler: System32), so
+    # it gets full paths: made from this folder, or given that way for another computer.
     directory = state_dir or DEFAULT_STATE_DIR[system]
+    policy = str(policy_file) if policy_file is not None else None
+    if here:
+        directory = os.path.abspath(directory)
+        policy = str(policy_file.resolve()) if policy_file is not None else None
+    for option, value in (("--state-dir", directory), ("--policy", policy)):
+        if value is None:
+            continue
+        if _CONTROL_CHARACTER.search(value):
+            _refuse_path(value, f"{option} cannot contain a line break or a control character.")
+        if not here and not _is_full_path(value, system):
+            _refuse_path(
+                value,
+                f"the job on the other computer does not start in this folder, so {option} "
+                "needs a full path there.",
+            )
+        if system == "windows" and _CMD_VARIABLE.search(value):
+            _refuse_path(value, "Task Scheduler reads %NAME% in the job's command as a variable.")
+    if system == "windows" and _CMD_VARIABLE.search(program[0]):
+        _refuse_path(program[0], "Task Scheduler reads %NAME% in the job's command as a variable.")
     extra = [flag for flag, on in (("--offline", offline), ("--skip-cve", skip_cve)) if on]
     try:
         name, script = generate_schedule(
@@ -1209,21 +1266,26 @@ def schedule(
         shown = os.path.abspath(path) if here else _path_argument(path, system)
         problem = _windows_path_problem(shown)
         if problem:
-            reason = f"{problem}, so the printed command could run another script."
-            err.print(
-                f"[bold red]{escape(f'Cannot use {shown}:')}[/] {escape(reason)}"
-                " Use --out with another path.",
-                soft_wrap=True,
+            _refuse_path(
+                shown,
+                f"{problem}, so the printed command could run another script. Use --out "
+                "with another path.",
             )
-            raise typer.Exit(EXIT_ERROR)
         _write_new_file(path, script, force=force, encoding="utf-8-sig", newline="\r\n")
         review = _command_line(
             system, "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shown
         )
         install = f"{review} -Apply"
     else:
+        shown = _path_argument(path, system)
+        if _CONTROL_CHARACTER.search(shown):
+            _refuse_path(
+                shown,
+                "a line break or another control character cannot be shown in a command. "
+                "Use --out with another path.",
+            )
         _write_new_file(path, script, force=force, encoding="utf-8", newline="\n")
-        review = _command_line(system, "bash", _path_argument(path, system))  # no root needed
+        review = _command_line(system, "bash", shown)  # no root needed
         install = f"sudo {review} --apply"
     # One unwrapped line each, printed as plain text, so that the commands can be copied
     # as they are (escape() would double a final backslash).

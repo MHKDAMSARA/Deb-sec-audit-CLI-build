@@ -14,8 +14,8 @@ risk correlation and configuration drift detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
-**Status:** finished and stable. The current release is 1.0.2, which fixes bugs found
-in 1.0.0 and 1.0.1. Later releases only fix reported bugs.
+**Status:** finished and stable. The current release is 1.0.3, which fixes bugs found
+in 1.0.0 to 1.0.2. Later releases only fix reported bugs.
 
 `deb-sec-audit scan` runs the native checks of the machine it is on.
 
@@ -209,23 +209,23 @@ On Windows and macOS, a different fact source feeds the same report model:
 Requires Python 3.11+ on Linux, Windows or macOS. deb-sec-audit is not published on
 PyPI: install it from the GitHub release or from the source code.
 
-**From the release.** Download `deb_sec_audit-1.0.2-py3-none-any.whl` and `SHA256SUMS`
-from the [1.0.2 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.2)
+**From the release.** Download `deb_sec_audit-1.0.3-py3-none-any.whl` and `SHA256SUMS`
+from the [1.0.3 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.3)
 into one folder. Check the wheel, then install it:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 python3 -m venv .venv && . .venv/bin/activate
-pip install deb_sec_audit-1.0.2-py3-none-any.whl
+pip install deb_sec_audit-1.0.3-py3-none-any.whl
 deb-sec-audit --version
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.2-py3-none-any.whl -ErrorAction Stop).Hash   # prints the line only if the file is intact
+(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.3-py3-none-any.whl -ErrorAction Stop).Hash   # prints the line only if the file is intact
 python -m venv .venv
-.venv\Scripts\pip install deb_sec_audit-1.0.2-py3-none-any.whl
+.venv\Scripts\pip install deb_sec_audit-1.0.3-py3-none-any.whl
 .venv\Scripts\Activate.ps1   # if PowerShell says running scripts is disabled, see below
 deb-sec-audit --version
 ```
@@ -241,13 +241,13 @@ first; it allows scripts in that window only. You can also skip activation and r
 The release files are built from the tagged commit by the
 [release workflow](.github/workflows/release.yml) on GitHub's runners. With the
 [GitHub CLI](https://cli.github.com/),
-`gh attestation verify deb_sec_audit-1.0.2-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
+`gh attestation verify deb_sec_audit-1.0.3-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
 proves which workflow and commit built the wheel.
 
 **With pipx**, straight from the release tag:
 
 ```bash
-pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.2
+pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.3
 ```
 
 **From the source code**, to read, test or change it:
@@ -453,6 +453,11 @@ make the printed command run a different script. An elevated PowerShell may not 
 network drive that was mapped without elevation, so write the installer to a local
 folder.
 
+The job does not start in the current folder, so a relative `--state-dir` or `--policy`
+becomes a full path. An installer for another computer (`--for`) needs full paths for
+that computer. On Windows, the job's paths must not contain `%NAME%` either, because
+Task Scheduler reads it as a variable.
+
 | OS | What is installed |
 |----|-------------------|
 | Linux | `deb-sec-audit-monitor.service` + `.timer` (systemd, `Persistent=true`, 15-minute random delay); without systemd, the crontab line to use instead |
@@ -482,7 +487,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.2
+      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.3
       - run: deb-sec-audit scan --sarif-out deb-sec-audit.sarif
       - uses: github/codeql-action/upload-sarif@v4
         with:
@@ -830,11 +835,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v1.0.2
+      A U D I T   v1.0.3
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 1.0.2 ──────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 1.0.3 ──────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9    Machine: virtual machine                               │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 6 skipped)  Kernel CIS: 57% (W_kern   │
@@ -872,7 +877,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 1.0.2 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 1.0.3 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │
@@ -975,7 +980,7 @@ publishes ports.
 | `scan --policy` / `monitor --policy` | 3 | the policy file is missing or invalid (the message says where) |
 | `diff` | 0 / 1 / 3 | clean / drift detected / unreadable or invalid snapshot |
 | `monitor` | 0 / 1 / 2 / 3 | done / drift with `--fail-on-drift` / CRITICAL risk with `--fail-on-critical` / state directory or baseline unusable |
-| `schedule`, `init-policy` | 0 / 3 | written / invalid value (such as `--time 25:00` or a broken policy file), file already there (without `--force`), or the file cannot be written there (for example a folder has the default installer name, or a Windows installer path has `[`, `]` or `%NAME%`) |
+| `schedule`, `init-policy` | 0 / 3 | written / invalid value (such as `--time 25:00` or a broken policy file), file already there (without `--force`), or the file cannot be written there (for example a folder has the default installer name, or a Windows installer path has `[`, `]` or `%NAME%`), or a path the job cannot use (such as a relative `--state-dir` with `--for`) |
 | any command | 2 | usage error, such as an unknown option, a missing argument or a file path that names a folder (the message starts with `Usage:`) |
 
 ## Development
@@ -1019,9 +1024,9 @@ CI also:
   then repeats it with `--offline` and requires the same result from the cache
 - checks the native report and validates its SARIF against the official OASIS SARIF
   2.1.0 schema
-- **applies the remediation on the throwaway runner**, then re-scans: every fix that
-  takes effect at once must now pass (unless the script left it for manual review), and
-  no control may regress
+- **applies the remediation on the throwaway runner** (Windows, macOS, and Ubuntu 22.04
+  and 24.04), then re-scans: every fix that takes effect at once must now pass (unless
+  the script left it for manual review), and no control may regress
 - smoke-tests the CLI in cmd and PowerShell
 - scans the real distro containers and runs the Docker lab
 - publishes failing tests and each live audit's results as annotations on the run, which

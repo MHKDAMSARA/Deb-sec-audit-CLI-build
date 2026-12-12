@@ -4,6 +4,58 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.3] - 2026-12-12
+
+A bug-fix release. The problems were found by a code review of the 1.0.2 changes. A
+security review of the whole tool found no vulnerabilities.
+
+### Fixed
+
+- On Windows, `schedule` accepts a path with two separate `%` signs again, such as a
+  folder called `10% - 20% plans`; 1.0.2 refused it. Only a variable name between the
+  signs, as in `Backup %DATE%`, is refused.
+- A relative `--state-dir` becomes a full path in the scheduled job. The job starts in
+  another folder (`/` or `C:\Windows\System32`), so it wrote its reports to another
+  folder than the one the installer had restricted to administrators. An installer for
+  another computer (`--for`) needs full paths for `--state-dir` and `--policy` and stops
+  with exit code 3 without them.
+- On Windows, `schedule` stops with exit code 3 when the job's state folder, policy file
+  or Python path contains `%NAME%`. Task Scheduler replaces it with a variable, so the
+  job would use another folder than the one the installer protects.
+- `install-schedule.ps1` and `remediate.ps1` keep a curly apostrophe (’) as text.
+  PowerShell ends a quoted string at it, so a path such as `C:\Users\Bob’s files`
+  made the installer fail.
+- `schedule` stops with exit code 3 when a path contains a line break or another control
+  character, which could split a systemd unit line or a printed command. A Windows
+  installer path that needs quotes may not end in `\`, which would hide the closing
+  quote.
+- `init-policy` on Windows says when its printed command must be pasted into PowerShell:
+  cmd reads `%NAME%` in the path as a variable.
+- `schedule` under a Cygwin or MSYS2 Python stops with exit code 3 and says why: Task
+  Scheduler cannot run their paths.
+- The notes at the top of `install-schedule.ps1` no longer say that the printed command
+  gives the full path, which is not true for an installer made on another computer.
+
+### Tests
+
+- CI now also applies the Linux fix script for real on throwaway Ubuntu 22.04 and 24.04
+  runners and scans again: every kernel, SSH and automatic-update fix must pass at once,
+  and no control may get worse. Before, only the Windows and macOS fix scripts were
+  applied in CI; the Linux one was checked and dry-run.
+
+### Check the download
+
+The release files are built from the tagged commit by the release workflow on GitHub's
+runners. In the folder with the downloaded files:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify deb_sec_audit-1.0.3-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build
+```
+
+Installation and use, including Windows: see the
+[README](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#installation).
+
 ## [1.0.2] - 2026-12-09
 
 A bug-fix release. The problems were found by a code review of the 1.0.1 changes. A
@@ -28,6 +80,19 @@ security review of the same changes found no vulnerabilities.
 - README: the exit-code table now says that a file path that names a folder is a usage
   error (exit code 2), and the scheduling section says that an elevated PowerShell may
   not see a mapped network drive.
+
+### Check the download
+
+The release files are built from the tagged commit by the release workflow on GitHub's
+runners. In the folder with the downloaded files:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify deb_sec_audit-1.0.2-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build
+```
+
+Installation and use, including Windows: see the
+[README](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#installation).
 
 ## [1.0.1] - 2026-12-07
 

@@ -20,7 +20,7 @@ from collections.abc import Sequence
 from xml.sax.saxutils import escape as xml_escape
 
 from deb_sec_audit import __version__
-from deb_sec_audit.remediate_windows import PROTECT_FOLDER
+from deb_sec_audit.remediate_windows import PROTECT_FOLDER, quote
 
 UNIT = "deb-sec-audit-monitor"
 LAUNCHD_LABEL = "io.github.mhkdamsara.deb-sec-audit.monitor"
@@ -248,10 +248,6 @@ chmod 0750 "$STATE_DIR"
 # --------------------------------------------------------------------------------------
 
 
-def _ps(text: str) -> str:
-    return "'" + text.replace("'", "''") + "'"
-
-
 def _windows_arguments(args: Sequence[str]) -> str:
     """One command-line string (Windows quoting rules) for ``New-ScheduledTaskAction``."""
     out = []
@@ -275,7 +271,7 @@ def windows_script(argv: Sequence[str], hour: int, minute: int, state_dir: str) 
     SAFE BY DEFAULT: without options this script only prints what it would install.
     Run it with -Apply or -Remove from an elevated PowerShell. That opens in another
     folder, so first go to the folder of this script (cd), or give its full path after
-    -File, as the command that deb-sec-audit printed does:
+    -File:
 
         powershell -NoProfile -ExecutionPolicy Bypass -File .\\install-schedule.ps1 -Apply
         powershell -NoProfile -ExecutionPolicy Bypass -File .\\install-schedule.ps1 -Remove
@@ -286,10 +282,10 @@ param([switch]$Apply, [switch]$Remove)
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$TaskName = {_ps(TASK_NAME)}
-$Execute = {_ps(execute)}
-$Arguments = {_ps(arguments)}
-$StateDir = {_ps(state_dir)}
+$TaskName = {quote(TASK_NAME)}
+$Execute = {quote(execute)}
+$Arguments = {quote(arguments)}
+$StateDir = {quote(state_dir)}
 $At = '{hour:02d}:{minute:02d}'
 
 function Write-Log([string]$Message) {{ Write-Host ('[deb-sec-audit] ' + $Message) }}

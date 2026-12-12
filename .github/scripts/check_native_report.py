@@ -1,4 +1,4 @@
-"""CI checks for native Windows and macOS scans (run on GitHub-hosted runners).
+"""CI checks for native scans and fix scripts (run on GitHub-hosted runners).
 
 check_native_report.py report REPORT.json SARIF.json SCHEMA.json
     The report comes from this OS's native auditor: the platform is supported,
@@ -6,7 +6,8 @@ check_native_report.py report REPORT.json SARIF.json SCHEMA.json
     validates against the OASIS SARIF 2.1.0 schema.
 
 check_native_report.py compare BEFORE.json AFTER.json SCRIPT
-    After applying the remediation SCRIPT on the throwaway runner, every
+    After applying the remediation SCRIPT on the throwaway runner (Windows,
+    macOS or Linux), every
     control the script fixes immediately (no restart needed) and that failed
     before must now pass, unless the script left it for manual review (a
     configuration profile or Group Policy owns it). No control may regress.
@@ -29,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-FAMILY = {"win32": "windows", "darwin": "macos"}
+FAMILY = {"win32": "windows", "darwin": "macos", "linux": "linux"}
 
 #: Controls whose fix takes effect at once (registry, net accounts, defaults, socketfilterfw).
 FIXED_IMMEDIATELY = {
@@ -56,6 +57,15 @@ FIXED_IMMEDIATELY = {
         "mac.accounts.autologin",
     },
 }
+#: Linux: the sysctl drop-in (sysctl --system), the sshd drop-in and the APT drop-in.
+LINUX_FIXED_PREFIXES = ("sysctl.", "ssh.", "apt.")
+
+
+def fixed_at_once(family: str, control: str) -> bool:
+    """Whether the remediation script fixes ``control`` without a restart."""
+    if family == "linux":
+        return control.startswith(LINUX_FIXED_PREFIXES)
+    return control in FIXED_IMMEDIATELY[family]
 
 
 def load(path: str) -> dict[str, Any]:
@@ -170,7 +180,9 @@ def compare(before_path: str, after_path: str, script_path: str) -> None:
     family = FAMILY[sys.platform]
     manual = manual_controls(script_path)
     fixed = sorted(
-        c for c in FIXED_IMMEDIATELY[family] if before.get(c) == "FAIL" and c not in manual
+        c
+        for c, status in before.items()
+        if status == "FAIL" and fixed_at_once(family, c) and c not in manual
     )
     still_failing = [c for c in fixed if after.get(c) != "PASS"]
     regressed = sorted(c for c, s in before.items() if s == "PASS" and after.get(c) == "FAIL")

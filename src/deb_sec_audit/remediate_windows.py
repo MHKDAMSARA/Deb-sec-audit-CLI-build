@@ -21,6 +21,7 @@ and CRLF line endings, as Windows PowerShell 5.1 expects.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 from deb_sec_audit import __version__
@@ -183,9 +184,16 @@ def _hive(key: str) -> str:
     return "HKEY_LOCAL_MACHINE" + key[4:] if key.startswith("HKLM\\") else key
 
 
+#: PowerShell ends a single-quoted string at ' and also at the curly single quotes.
+_SINGLE_QUOTE = re.compile("['\u2018\u2019\u201a\u201b]")
+
+
 def quote(text: str) -> str:
-    """A PowerShell single-quoted string literal (no expansion)."""
-    return "'" + text.replace("'", "''") + "'"
+    """A PowerShell single-quoted string literal (no expansion).
+
+    Each quote character is doubled, which PowerShell reads as that one character.
+    """
+    return "'" + _SINGLE_QUOTE.sub(lambda m: m.group(0) * 2, text) + "'"
 
 
 def _section(title: str, checks: Sequence[CheckResult], handled: set[str]) -> list[str]:
