@@ -530,11 +530,14 @@ sudo ./remediate.sh --apply  # backs up to /var/backups/deb-sec-audit-<timestamp
 The script is written with mode `0750` and does the following:
 
 - writes sysctl fixes to `/etc/sysctl.d/99-deb-sec-audit.conf` and runs `sysctl --system`
+  (when it turns `ip_forward` off, it also sets `accept_redirects` to 0 again, because
+  the kernel turns ICMP redirects back on at that moment)
 - writes SSH fixes to `/etc/ssh/sshd_config.d/00-deb-sec-audit.conf`, but only when its
   `Include` comes before the directives being fixed; otherwise it prepends them to
   `sshd_config`
 - runs `sshd -t`, and **restores the backup automatically** if validation fails
-- reloads `ssh.service` (Debian/Ubuntu) or `sshd.service` (RHEL/SUSE), whichever exists
+- reloads `ssh.service` (Debian/Ubuntu) or `sshd.service` (RHEL/SUSE), whichever exists,
+  if it is running (an sshd started from a socket reads the new settings when it starts)
 - Debian/Ubuntu: installs `unattended-upgrades` and writes the late-sorting APT drop-in
   `99zz-deb-sec-audit-auto-upgrades` (APT keeps the last value it reads)
 - RHEL family: installs `dnf-automatic` (or `dnf5-plugin-automatic`), sets

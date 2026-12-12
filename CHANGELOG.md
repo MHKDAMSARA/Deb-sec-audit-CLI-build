@@ -6,11 +6,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [1.0.3] - 2026-12-12
 
-A bug-fix release. The problems were found by a code review of the 1.0.2 changes. A
-security review of the whole tool found no vulnerabilities.
+A bug-fix release. The problems were found by code reviews of the changes and by
+applying the Linux fix script in CI. A security review of the whole tool found no
+vulnerabilities.
 
 ### Fixed
 
+- The Linux fix script no longer turns ICMP redirects back on. When it turned IPv4
+  forwarding off, for example on a Docker host, the kernel set
+  `net.ipv4.conf.all.accept_redirects` back to 1, so that control went from PASS to
+  FAIL. The script now sets it to 0 right after `ip_forward`. Applying the script in CI
+  found this.
+- On Debian and Ubuntu, the Linux fix script creates `/run/sshd` before it checks the new
+  SSH settings with `sshd -t`. When sshd starts from a socket (Ubuntu 24.04) and nobody
+  has connected yet, the folder does not exist, so `sshd -t` failed and the script put
+  the backup back and stopped. The script now reloads sshd only when it is running;
+  otherwise sshd reads the new settings when it starts.
+- `schedule --for linux` or `--for macos`, run on Windows, keeps a full `--policy` path
+  such as `/etc/dsa/policy.toml`. It became `\etc\dsa\policy.toml` and was refused.
 - On Windows, `schedule` accepts a path with two separate `%` signs again, such as a
   folder called `10% - 20% plans`; 1.0.2 refused it. Only a variable name between the
   signs, as in `Backup %DATE%`, is refused.
@@ -41,7 +54,8 @@ security review of the whole tool found no vulnerabilities.
 - CI now also applies the Linux fix script for real on throwaway Ubuntu 22.04 and 24.04
   runners and scans again: every kernel, SSH and automatic-update fix must pass at once,
   and no control may get worse. Before, only the Windows and macOS fix scripts were
-  applied in CI; the Linux one was checked and dry-run.
+  applied in CI; the Linux one was checked and dry-run. If the script fails, CI shows its
+  last lines.
 
 ### Check the download
 

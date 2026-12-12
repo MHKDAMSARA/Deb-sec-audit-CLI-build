@@ -135,7 +135,15 @@ jobs:
         if: matrix.python-version == '3.12'
         run: |
           deb-sec-audit scan --skip-cve --json --remediate-out remediate-apply.sh > before.json
-          sudo bash ./remediate-apply.sh --apply
+          status=0
+          sudo bash ./remediate-apply.sh --apply > apply.log 2>&1 || status=$?
+          cat apply.log
+          if [ "$status" -ne 0 ]; then
+            # Show the script's last lines as an annotation too.
+            last=$(tail -n 8 apply.log | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+            echo "::error title=fix script exited with $status::${last}"
+            exit 1
+          fi
           deb-sec-audit scan --skip-cve --json > after.json
           python .github/scripts/check_native_report.py compare before.json after.json remediate-apply.sh
 

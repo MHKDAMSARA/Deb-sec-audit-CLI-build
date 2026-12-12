@@ -1231,7 +1231,8 @@ def schedule(
     # The job does not start in this folder (systemd: /, Task Scheduler: System32), so
     # it gets full paths: made from this folder, or given that way for another computer.
     directory = state_dir or DEFAULT_STATE_DIR[system]
-    policy = str(policy_file) if policy_file is not None else None
+    # A path given for another computer is written in that computer's path syntax.
+    policy = _path_argument(policy_file, system) if policy_file is not None else None
     if here:
         directory = os.path.abspath(directory)
         policy = str(policy_file.resolve()) if policy_file is not None else None

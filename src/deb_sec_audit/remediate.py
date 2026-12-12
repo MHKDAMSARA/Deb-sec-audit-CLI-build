@@ -11,7 +11,8 @@ gets PowerShell (see :mod:`remediate_windows`). The bash script:
 * enables unattended security upgrades through a late-sorting APT drop-in
   (APT applies the *last* value it reads) on Debian/Ubuntu, or dnf-automatic on
   RHEL-family systems;
-* reloads ``ssh.service`` or ``sshd.service``, whichever the host uses.
+* reloads ``ssh.service`` or ``sshd.service``, whichever the host uses, if it is
+  running (a socket-started sshd reads the new settings when it next starts).
 
 On macOS it turns on the Application Firewall, stealth mode, Gatekeeper and the
 automatic Software Update settings, disables the guest account and automatic login,
@@ -47,6 +48,8 @@ from deb_sec_audit.patch_advice import os_update_comments
 from deb_sec_audit.remediate_windows import generate_powershell_script
 
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
+IP_FORWARD = "net.ipv4.ip_forward"
+ACCEPT_REDIRECTS = "net.ipv4.conf.all.accept_redirects"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-deb-sec-audit.conf"
 APT_DROPIN = "/etc/apt/apt.conf.d/99zz-deb-sec-audit-auto-upgrades"
 DNF_CONF = "/etc/dnf/automatic.conf"
@@ -154,12 +157,24 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
         lines.append(
             f"#   {ctl.key}: current={one_line(actual)} expected={ctl.expected}  ({ctl.title})"
         )
-    if any(c.key == "net.ipv4.ip_forward" for c in ctls):
+    settings = [(c.key, c.expected) for c in ctls]
+    if any(c.key == IP_FORWARD for c in ctls):
         lines.append(
             "# WARNING: disabling ip_forward breaks routers, VPN gateways and container NAT "
             "(Docker/LXD)."
         )
-    body = "\\n".join(["# Managed by deb-sec-audit", *(f"{c.key} = {c.expected}" for c in ctls)])
+        # Turning forwarding off makes the kernel accept ICMP redirects again (it sets
+        # all.accept_redirects to the opposite value), and sysctl applies the lines in
+        # order: so accept_redirects comes right after ip_forward, even if it passed.
+        redirects = expected[f"sysctl.{ACCEPT_REDIRECTS}"]
+        settings = [s for s in settings if s[0] != ACCEPT_REDIRECTS]
+        after = next(i for i, s in enumerate(settings) if s[0] == IP_FORWARD) + 1
+        settings.insert(after, (redirects.key, redirects.expected))
+        lines.append(
+            f"# {ACCEPT_REDIRECTS} = {redirects.expected} follows ip_forward: turning "
+            "forwarding off makes the kernel accept ICMP redirects again."
+        )
+    body = "\\n".join(["# Managed by deb-sec-audit", *(f"{k} = {v}" for k, v in settings)])
     lines += [
         f"backup {SYSCTL_DROPIN}",
         f"write_file {SYSCTL_DROPIN} \"$(printf '{body}')\"",
@@ -221,6 +236,17 @@ def _ssh_section(
         ),
         "    fi",
         '    if [[ "${APPLY}" -eq 1 ]]; then',
+        *(
+            []
+            if system == "darwin"
+            else [
+                "        # Debian and Ubuntu can start sshd from a socket, so its privilege",
+                "        # separation folder may not exist yet, and sshd -t needs it.",
+                "        if [[ -f /etc/debian_version && ! -d /run/sshd ]]; then",
+                "            mkdir -p -m 0755 /run/sshd",
+                "        fi",
+            ]
+        ),
         "        if ! sshd -t; then",
         '            log "sshd -t failed: restoring backup" >&2',
         f"            rm -f {SSHD_DROPIN}",
@@ -242,8 +268,13 @@ def _ssh_section(
                 "sshd.service.",
                 "    ssh_unit=sshd.service",
                 "    if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi",
-                '    run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart sshd '
-                'manually"',
+                '    if systemctl is-active --quiet "${ssh_unit}"; then',
+                '        run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart '
+                'sshd manually"',
+                "    else",
+                '        log "${ssh_unit} is not running: sshd reads the new settings when it '
+                'starts"',
+                "    fi",
             ]
         ),
         "else",

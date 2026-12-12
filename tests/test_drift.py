@@ -191,3 +191,54 @@ def test_remediation_script_content(tmp_path: Path) -> None:
 
 def test_remediation_nothing_to_do() -> None:
     assert "No automatically remediable findings" in generate_script(make_report().checks)
+
+
+def _sysctl_check(key: str, actual: str, expected: str = "0") -> CheckResult:
+    status = PASS if actual == expected else FAIL
+    return CheckResult(f"sysctl.{key}", "kernel", key, expected, actual, status)
+
+
+def _sysctl_drop_in(script: str) -> list[str]:
+    line = script.split("write_file /etc/sysctl.d/99-deb-sec-audit.conf", 1)[1]
+    body = line.split("\n", 1)[0].split("printf '", 1)[1].rsplit("')", 1)[0]
+    return body.split("\\n")
+
+
+@pytest.mark.parametrize("redirects", ["0", "1"])
+@pytest.mark.parametrize("forward_first", [True, False])
+def test_turning_forwarding_off_keeps_icmp_redirects_off(
+    redirects: str, forward_first: bool
+) -> None:
+    # Linux accepts ICMP redirects again when ip_forward goes from 1 to 0 (a Docker
+    # host), so the drop-in sets accept_redirects after ip_forward, even if it passed.
+    checks = [
+        _sysctl_check("net.ipv4.ip_forward", "1"),
+        _sysctl_check("net.ipv4.conf.all.accept_redirects", redirects),
+    ]
+    script = generate_script(checks if forward_first else checks[::-1])
+    drop_in = _sysctl_drop_in(script)
+    assert drop_in.count("net.ipv4.conf.all.accept_redirects = 0") == 1
+    assert drop_in.index("net.ipv4.ip_forward = 0") + 1 == drop_in.index(
+        "net.ipv4.conf.all.accept_redirects = 0"
+    )
+    assert "follows ip_forward" in script
+
+
+def test_icmp_redirects_alone_need_no_forwarding_change() -> None:
+    script = generate_script([_sysctl_check("net.ipv4.conf.all.accept_redirects", "1")])
+    assert _sysctl_drop_in(script) == [
+        "# Managed by deb-sec-audit",
+        "net.ipv4.conf.all.accept_redirects = 0",
+    ]
+    assert "ip_forward" not in script
+
+
+def test_ssh_fix_prepares_sshd_and_reloads_only_a_running_one() -> None:
+    root_login = CheckResult("ssh.PermitRootLogin", "ssh", "sshd", "no", "yes", FAIL)
+    script = generate_script([root_login])
+    # Ubuntu can start sshd from a socket: sshd -t needs /run/sshd, which may not exist.
+    assert script.index("mkdir -p -m 0755 /run/sshd") < script.index("if ! sshd -t; then")
+    assert 'if systemctl is-active --quiet "${ssh_unit}"; then' in script
+    assert "is not running: sshd reads the new settings when it starts" in script
+    mac = generate_script([root_login], system="darwin")
+    assert "/run/sshd" not in mac and "systemctl" not in mac
