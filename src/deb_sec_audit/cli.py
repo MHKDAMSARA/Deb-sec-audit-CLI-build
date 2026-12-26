@@ -541,6 +541,9 @@ def _write_outputs(
             system=host.system,
             patch=cve.os_patch if cve else None,
             limits=outcome.policy.policy.limits if outcome.policy else DEFAULT_LIMITS,
+            left_alone=outcome.policy.left_alone(c.control_id for c in hardening.checks)
+            if outcome.policy
+            else (),
         )
         if host.system == "windows":
             hint = "" if remediate_out.suffix.lower() == ".ps1" else "; save it as .ps1 to run it"
@@ -1216,9 +1219,12 @@ def schedule(
     if system not in DEFAULT_STATE_DIR:
         err.print("[bold red]--for must be linux, windows or macos[/]")
         raise typer.Exit(EXIT_ERROR)
-    if policy_file is not None:
-        _load_policy(policy_file)  # refuse to schedule a broken policy
     here = target is None or system == current_system()
+    if policy_file is not None and here:
+        _load_policy(policy_file)  # refuse to schedule a broken policy
+    elif policy_file is not None:
+        # The path is one on the other computer, so this one cannot read the file.
+        err.print("[dim]- The job checks the policy file when it runs on that computer.[/]")
     if here and system == "windows" and sys.platform in ("cygwin", "msys"):
         err.print(
             "[bold red]Task Scheduler cannot run this Cygwin or MSYS2 Python.[/] Run "

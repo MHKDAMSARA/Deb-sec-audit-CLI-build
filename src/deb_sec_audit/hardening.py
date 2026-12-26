@@ -352,6 +352,42 @@ SYSCTL_CONTROLS: tuple[SysctlControl, ...] = (
     SysctlControl("fs.suid_dumpable", "0", frozenset({"0"}), "SUID core dumps disabled"),
 )
 
+IP_FORWARD = "net.ipv4.ip_forward"
+ACCEPT_REDIRECTS = "net.ipv4.conf.all.accept_redirects"
+#: Interfaces take their accept_redirects from here: a new one, and an existing one whose
+#: own value was never set, which follows it when it changes.
+REDIRECTS_DEFAULT = "net.ipv4.conf.default.accept_redirects"
+_SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
+
+
+def _sysctl_hint(ctl: SysctlControl) -> str:
+    """The manual fix for ``ctl``; turning forwarding off turns ICMP redirects back on."""
+    if ctl.key == IP_FORWARD:
+        return (
+            f"sysctl -w {IP_FORWARD}=0, then sysctl -w {ACCEPT_REDIRECTS}=0 and sysctl -w "
+            f"{REDIRECTS_DEFAULT}=0, because turning forwarding off makes the kernel accept "
+            f"ICMP redirects again (persist all three, in this order, in {_SYSCTL_DROPIN})"
+        )
+    if ctl.key == ACCEPT_REDIRECTS:
+        return (
+            f"sysctl -w {ACCEPT_REDIRECTS}=0 and sysctl -w {REDIRECTS_DEFAULT}=0 "
+            f"(persist both in {_SYSCTL_DROPIN})"
+        )
+    return f"sysctl -w {ctl.key}={ctl.expected} (persist in {_SYSCTL_DROPIN})"
+
+
+def _redirects_by_default(proc_root: Path) -> str | None:
+    """``default.accept_redirects`` if it lets interfaces accept ICMP redirects, else None.
+
+    With forwarding off, an interface accepts redirects when "all" OR its own value is 1,
+    and its own value comes from "default". With forwarding on, both must be 1, so
+    ``all.accept_redirects = 0`` is enough.
+    """
+    default = read_sysctl(REDIRECTS_DEFAULT, proc_root)
+    if default in (None, "0") or read_sysctl(IP_FORWARD, proc_root) == "1":
+        return None
+    return default
+
 
 def sysctl_path(key: str, proc_root: Path) -> Path:
     return proc_root / "sys" / Path(*key.split("."))
@@ -369,6 +405,11 @@ def check_sysctl(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
         path = sysctl_path(ctl.key, proc_root)
         actual = read_sysctl(ctl.key, proc_root)
         status = SKIP if actual is None else PASS if actual in ctl.accepted else FAIL
+        evidence = _posix(path) if actual is not None else f"{_posix(path)} unreadable"
+        default = _redirects_by_default(proc_root) if ctl.key == ACCEPT_REDIRECTS else None
+        if status == PASS and default is not None:
+            status, actual = FAIL, f"{actual} (default: {default})"
+            evidence += f"; {_posix(sysctl_path(REDIRECTS_DEFAULT, proc_root))}"
         results.append(
             CheckResult(
                 control_id=f"sysctl.{ctl.key}",
@@ -377,10 +418,9 @@ def check_sysctl(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
                 expected=ctl.expected,
                 actual=actual,
                 status=status,
-                remediation=f"sysctl -w {ctl.key}={ctl.expected} "
-                f"(persist in /etc/sysctl.d/99-deb-sec-audit.conf)",
+                remediation=_sysctl_hint(ctl),
                 severity=ctl.severity,
-                evidence=_posix(path) if actual is not None else f"{_posix(path)} unreadable",
+                evidence=evidence,
                 location=_posix(path),
                 line=1 if actual is not None else 0,
             )

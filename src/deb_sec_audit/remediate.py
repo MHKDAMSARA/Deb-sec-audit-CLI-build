@@ -7,12 +7,14 @@ gets PowerShell (see :mod:`remediate_windows`). The bash script:
 * requires root when applying;
 * backs up every file it touches to ``/var/backups/deb-sec-audit-<timestamp>/``;
 * writes sysctl settings to a dedicated drop-in and validates ``sshd -t`` before
-  reloading, restoring the backup automatically if validation fails;
+  reloading, restoring the backup automatically if validation fails; a drop-in it
+  writes again keeps the settings an earlier run put there;
 * enables unattended security upgrades through a late-sorting APT drop-in
   (APT applies the *last* value it reads) on Debian/Ubuntu, or dnf-automatic on
   RHEL-family systems;
 * reloads ``ssh.service`` or ``sshd.service``, whichever the host uses, if it is
-  running (a socket-started sshd reads the new settings when it next starts).
+  running (a socket-started sshd reads the new settings when it next starts), and
+  logs a warning to restart sshd by hand when it runs another way (no systemd).
 
 On macOS it turns on the Application Firewall, stealth mode, Gatekeeper and the
 automatic Software Update settings, disables the guest account and automatic login,
@@ -26,30 +28,34 @@ manual-review guidance. Nothing here modifies the live system; it only renders t
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 from deb_sec_audit import __version__
 from deb_sec_audit._utils import one_line
 from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import (
+    ACCEPT_REDIRECTS,
     APT_UNATTENDED_KEY,
     APT_UPDATE_KEY,
     DEFAULT_LIMITS,
     FAIL,
+    IP_FORWARD,
+    REDIRECTS_DEFAULT,
+    SKIP,
     SSHD_CANONICAL,
     SYSCTL_CONTROLS,
+    WAIVED,
     CheckResult,
     Limits,
     _ssh_fix_value,
 )
 from deb_sec_audit.macos import SOCKETFILTERFW, UPDATE_CONTROLS
 from deb_sec_audit.patch_advice import os_update_comments
+from deb_sec_audit.policy import DISABLED_EVIDENCE
 from deb_sec_audit.remediate_windows import generate_powershell_script
 
 SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
-IP_FORWARD = "net.ipv4.ip_forward"
-ACCEPT_REDIRECTS = "net.ipv4.conf.all.accept_redirects"
 SSHD_DROPIN = "/etc/ssh/sshd_config.d/00-deb-sec-audit.conf"
 APT_DROPIN = "/etc/apt/apt.conf.d/99zz-deb-sec-audit-auto-upgrades"
 DNF_CONF = "/etc/dnf/automatic.conf"
@@ -140,8 +146,55 @@ else
 fi
 """
 
+#: Rewriting a drop-in must not drop the settings an earlier run wrote there.
+_KEPT_SETTINGS = r"""
+kept_settings() {
+    # kept_settings <file> <ssh|sysctl> <key>...: print every setting in <file> except
+    # those for <key>..., each after a line break (comments and blank lines are left out).
+    # In sshd files, a Match block (it lasts to the end of the file) is kept as it is.
+    local file="$1" style="$2"
+    shift 2
+    if [[ ! -f "${file}" ]]; then
+        return 0
+    fi
+    awk -v style="${style}" -v keys="$*" '
+        BEGIN { n = split(keys, k, " "); for (i = 1; i <= n; i++) skip[tolower(k[i])] = 1 }
+        /^[ \t]*([#;]|$)/ { next }
+        {
+            key = $0
+            sub(/^[ \t]+/, "", key)
+            if (style == "ssh") {
+                split(key, f, /[ \t=]+/)
+                key = f[1]
+                if (tolower(key) == "match") in_match = 1
+            } else {
+                sub(/^-/, "", key); sub(/[ \t]*=.*/, "", key); gsub(/\//, ".", key)
+            }
+            if (in_match || !(tolower(key) in skip)) printf "\n%s", $0
+        }' "${file}"
+}
+"""
 
-def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
+
+def _left_alone(
+    checks: Sequence[CheckResult], control_id: str, left_alone: Collection[str] = ()
+) -> bool:
+    """Whether the policy waived ``control_id`` or switched it off: it is not remediated.
+
+    ``left_alone`` (from the policy) also covers a waived control that passes now.
+    """
+    return control_id in left_alone or any(
+        c.control_id == control_id
+        and (c.status == WAIVED or (c.status == SKIP and c.evidence == DISABLED_EVIDENCE))
+        for c in checks
+    )
+
+
+def _sysctl_section(
+    failed: Sequence[CheckResult],
+    checks: Sequence[CheckResult] = (),
+    left_alone: Collection[str] = (),
+) -> list[str]:
     expected = {f"sysctl.{c.key}": c for c in SYSCTL_CONTROLS}
     ctls = [expected[c.control_id] for c in failed if c.control_id in expected]
     if not ctls:
@@ -157,27 +210,52 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
         lines.append(
             f"#   {ctl.key}: current={one_line(actual)} expected={ctl.expected}  ({ctl.title})"
         )
-    settings = [(c.key, c.expected) for c in ctls]
-    if any(c.key == IP_FORWARD for c in ctls):
+    redirects = expected[f"sysctl.{ACCEPT_REDIRECTS}"].expected
+    # With forwarding off, an interface accepts ICMP redirects if "all" or its own value
+    # (taken from "default") is 1, so both are set.
+    no_redirects = [(ACCEPT_REDIRECTS, redirects), (REDIRECTS_DEFAULT, redirects)]
+    forward = any(c.key == IP_FORWARD for c in ctls)
+    # Turning forwarding off makes the kernel accept ICMP redirects again (it sets
+    # all.accept_redirects to the opposite value), and sysctl applies the lines in order:
+    # so they come right after ip_forward, even if they passed, unless the policy keeps
+    # them as they are.
+    after_forward = forward and not _left_alone(checks, f"sysctl.{ACCEPT_REDIRECTS}", left_alone)
+    settings: list[tuple[str, str]] = []
+    for ctl in ctls:
+        if ctl.key != ACCEPT_REDIRECTS:
+            settings.append((ctl.key, ctl.expected))
+        if (ctl.key == ACCEPT_REDIRECTS and not after_forward) or (
+            ctl.key == IP_FORWARD and after_forward
+        ):
+            settings += no_redirects
+    if forward:
         lines.append(
             "# WARNING: disabling ip_forward breaks routers, VPN gateways and container NAT "
             "(Docker/LXD)."
         )
-        # Turning forwarding off makes the kernel accept ICMP redirects again (it sets
-        # all.accept_redirects to the opposite value), and sysctl applies the lines in
-        # order: so accept_redirects comes right after ip_forward, even if it passed.
-        redirects = expected[f"sysctl.{ACCEPT_REDIRECTS}"]
-        settings = [s for s in settings if s[0] != ACCEPT_REDIRECTS]
-        after = next(i for i, s in enumerate(settings) if s[0] == IP_FORWARD) + 1
-        settings.insert(after, (redirects.key, redirects.expected))
         lines.append(
-            f"# {ACCEPT_REDIRECTS} = {redirects.expected} follows ip_forward: turning "
-            "forwarding off makes the kernel accept ICMP redirects again."
+            f"# {ACCEPT_REDIRECTS} and {REDIRECTS_DEFAULT} = {redirects} follow ip_forward: "
+            "turning forwarding off makes the kernel accept ICMP redirects again."
+            if after_forward
+            else f"# {ACCEPT_REDIRECTS} is left as it is (waived or switched off by the "
+            "policy): turning forwarding off makes the kernel accept ICMP redirects again."
         )
-    body = "\\n".join(["# Managed by deb-sec-audit", *(f"{k} = {v}" for k, v in settings)])
+    # An earlier run's setting for a control the policy now leaves alone is dropped, so
+    # that the file does not enforce it (ip_forward = 0 on a Docker host, for example).
+    dropped = [
+        k
+        for c in SYSCTL_CONTROLS
+        if _left_alone(checks, f"sysctl.{c.key}", left_alone)
+        for k in ([k for k, _ in no_redirects] if c.key == ACCEPT_REDIRECTS else [c.key])
+    ]
+    keys = " ".join([*(k for k, _ in settings), *dropped])
+    new = "\\n".join(f"{k} = {v}" for k, v in settings)
     lines += [
         f"backup {SYSCTL_DROPIN}",
-        f"write_file {SYSCTL_DROPIN} \"$(printf '{body}')\"",
+        "# Settings an earlier run wrote there stay (unless the policy now leaves them",
+        "# alone); the new ones come last, in this order.",
+        f"write_file {SYSCTL_DROPIN} \"$(printf '# Managed by deb-sec-audit'; "
+        f"kept_settings {SYSCTL_DROPIN} sysctl {keys}; printf '\\n{new}')\"",
         f"run chmod 0644 {SYSCTL_DROPIN}",
         f'run sysctl --system || log "WARNING: sysctl --system reported errors; '
         f'review {SYSCTL_DROPIN}"',
@@ -186,13 +264,19 @@ def _sysctl_section(failed: Sequence[CheckResult]) -> list[str]:
 
 
 def _ssh_section(
-    failed: Sequence[CheckResult], system: str = "linux", limits: Limits = DEFAULT_LIMITS
+    failed: Sequence[CheckResult],
+    system: str = "linux",
+    limits: Limits = DEFAULT_LIMITS,
+    checks: Sequence[CheckResult] = (),
+    left_alone: Collection[str] = (),
 ) -> list[str]:
     canonical = {f"ssh.{v}": v for v in SSHD_CANONICAL.values()}
     keys = [canonical[c.control_id] for c in failed if c.control_id in canonical]
     if not keys:
         return []
     lower = {v: k for k, v in SSHD_CANONICAL.items()}
+    # An earlier run's line for a control the policy now leaves alone is dropped.
+    dropped = [lower[v] for cid, v in canonical.items() if _left_alone(checks, cid, left_alone)]
     settings = [f"{k} {_ssh_fix_value(lower[k], limits)}" for k in keys]
     body = "\\n".join(["# Managed by deb-sec-audit", *settings])
     # sshd honours the first occurrence of a keyword, so prepending overrides later lines
@@ -222,10 +306,18 @@ def _ssh_section(
         r'        line ~ /^include[ \t]+(\/etc\/ssh\/)?sshd_config\.d\// { print "yes"; exit }',
         r'        line ~ /^match[ \t]/ { print "no"; exit }',
         r'        { split(line, f, /[ \t=]+/); if (f[1] in want) { print "no"; exit } }',
-        "    ' /etc/ssh/sshd_config)\"",
-        '    if [[ "${include_first}" == "yes" ]]; then',
+        # Fedora and RHEL let only root read sshd_config: a dry-run as a user goes on.
+        "    ' /etc/ssh/sshd_config)\" || include_first=unreadable",
+        '    if [[ "${include_first}" == "unreadable" ]]; then',
+        '        log "WARNING: cannot read /etc/ssh/sshd_config: run the script with sudo to see '
+        'the SSH changes"',
+        '    elif [[ "${include_first}" == "yes" ]]; then',
         f"        backup {SSHD_DROPIN}",
-        f"        write_file {SSHD_DROPIN} \"$(printf '{body}')\"",
+        "        # Settings an earlier run wrote there stay (unless the policy now leaves",
+        "        # them alone), and so does a Match block, whole. They go after the new ones,",
+        "        # so a Match block cannot take in the new settings.",
+        f"        write_file {SSHD_DROPIN} \"$(printf '{body}'; "
+        f'kept_settings {SSHD_DROPIN} ssh {" ".join([managed, *dropped])})"',
         f"        run chmod 0644 {SSHD_DROPIN}",
         "    else",
         "        # No (early enough) Include: prepend settings to the main file instead.",
@@ -242,8 +334,10 @@ def _ssh_section(
             else [
                 "        # Debian and Ubuntu can start sshd from a socket, so its privilege",
                 "        # separation folder may not exist yet, and sshd -t needs it.",
+                "        # If it cannot be made, sshd -t below fails and the backup goes back.",
                 "        if [[ -f /etc/debian_version && ! -d /run/sshd ]]; then",
-                "            mkdir -p -m 0755 /run/sshd",
+                "            mkdir -p -m 0755 /run/sshd "
+                '|| log "WARNING: could not create /run/sshd"',
                 "        fi",
             ]
         ),
@@ -267,13 +361,28 @@ def _ssh_section(
                 "    # Debian/Ubuntu name the unit ssh.service; RHEL-family and SUSE use "
                 "sshd.service.",
                 "    ssh_unit=sshd.service",
-                "    if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi",
-                '    if systemctl is-active --quiet "${ssh_unit}"; then',
-                '        run systemctl reload "${ssh_unit}" || log "WARNING: reload or restart '
-                'sshd manually"',
-                "    else",
-                '        log "${ssh_unit} is not running: sshd reads the new settings when it '
-                'starts"',
+                "    reloaded=0",
+                "    # systemctl also fails without systemd (a container, SysV init): then only",
+                "    # a restart by hand gives a running sshd the new settings.",
+                "    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then",
+                "        if systemctl cat ssh.service >/dev/null 2>&1; then "
+                "ssh_unit=ssh.service; fi",
+                '        if systemctl is-active --quiet "${ssh_unit}"; then',
+                '            run systemctl reload "${ssh_unit}" || log "WARNING: reload or '
+                'restart sshd manually"',
+                "            reloaded=1",
+                "        fi",
+                "    fi",
+                '    if [[ "${reloaded}" -eq 0 ]]; then',
+                "        if ! command -v pgrep >/dev/null 2>&1; then",
+                '            log "WARNING: if sshd is running, restart it by hand: it keeps the '
+                'old settings until then"',
+                "        elif pgrep -x sshd >/dev/null 2>&1; then",
+                '            log "WARNING: sshd is running, but not as ${ssh_unit}: restart it '
+                'by hand to use the new settings"',
+                "        else",
+                '            log "sshd is not running: it reads the new settings when it starts"',
+                "        fi",
                 "    fi",
             ]
         ),
@@ -424,6 +533,8 @@ def _macos_sections(
     failed: Sequence[CheckResult],
     patch: OSPatchStatus | None = None,
     limits: Limits = DEFAULT_LIMITS,
+    checks: Sequence[CheckResult] = (),
+    left_alone: Collection[str] = (),
 ) -> list[str]:
     by_id = {c.control_id: c for c in failed}
     handled: set[str] = set()
@@ -481,7 +592,7 @@ def _macos_sections(
                 "run rm -f /etc/kcpassword",
             ]
 
-    ssh = _ssh_section(failed, system="darwin", limits=limits)
+    ssh = _ssh_section(failed, "darwin", limits, checks, left_alone)
     if ssh:
         handled.update(c.control_id for c in failed if c.control_id.startswith("ssh."))
         lines += ssh
@@ -506,23 +617,26 @@ def generate_script(
     system: str = "linux",
     patch: OSPatchStatus | None = None,
     limits: Limits = DEFAULT_LIMITS,
+    left_alone: Collection[str] = (),
 ) -> str:
     """Render the remediation script for the failed checks (deterministic output).
 
     ``system`` is ``linux`` or ``darwin`` (bash) or ``windows`` (PowerShell).
     ``patch`` (Windows and macOS) adds the missing OS updates to the manual list, and
-    ``limits`` are the policy thresholds to set. Waived controls are left alone.
+    ``limits`` are the policy thresholds to set. Controls the policy waived or switched
+    off are left alone; ``left_alone`` names them all (see
+    :meth:`PolicyOutcome.left_alone`), including waived ones that pass now.
     """
     if system == "windows":
         return generate_powershell_script(checks, patch, limits)
     failed = [c for c in checks if c.status == FAIL]
-    parts = [_HEADER.format(version=__version__).rstrip("\n")]
+    parts = [_HEADER.format(version=__version__).rstrip("\n"), _KEPT_SETTINGS.rstrip("\n")]
     if system == "darwin":
-        sections = _macos_sections(failed, patch, limits)
+        sections = _macos_sections(failed, patch, limits, checks, left_alone)
     else:
         sections = (
-            _sysctl_section(failed)
-            + _ssh_section(failed, limits=limits)
+            _sysctl_section(failed, checks, left_alone)
+            + _ssh_section(failed, "linux", limits, checks, left_alone)
             + _apt_section(failed)
             + _dnf_section(failed)
             + _manual_section(failed, unexpected_suid)
@@ -541,10 +655,11 @@ def write_script(
     system: str = "linux",
     patch: OSPatchStatus | None = None,
     limits: Limits = DEFAULT_LIMITS,
+    left_alone: Collection[str] = (),
 ) -> Path:
     """Write the script; PowerShell gets a UTF-8 BOM and CRLF for Windows PowerShell 5.1."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    content = generate_script(checks, unexpected_suid, system, patch, limits)
+    content = generate_script(checks, unexpected_suid, system, patch, limits, left_alone)
     if system == "windows":
         path.write_text(content, encoding="utf-8-sig", newline="\r\n")
     else:

@@ -75,6 +75,46 @@ def test_sysctl_missing_proc_root_skips(tmp_path: Path) -> None:
     assert all(r.status == SKIP for r in results)
 
 
+@pytest.mark.parametrize(
+    ("forward", "default", "status"),
+    [
+        ("0", "1", FAIL),  # forwarding off: interfaces that follow "default" accept them
+        ("0", "0", PASS),
+        ("1", "1", PASS),  # forwarding on: "all" = 0 is enough
+        ("0", None, PASS),  # not readable: only "all" counts
+    ],
+)
+def test_icmp_redirects_check_the_value_interfaces_follow(
+    make_proc, forward: str, default: str | None, status: str
+) -> None:
+    values = dict(HARDENED_SYSCTL, **{"net.ipv4.ip_forward": forward})
+    if default is not None:
+        values["net.ipv4.conf.default.accept_redirects"] = default
+    check = by_id(check_sysctl(make_proc(values)))["sysctl.net.ipv4.conf.all.accept_redirects"]
+    assert check.status == status
+    if status == FAIL:
+        assert check.actual == "0 (default: 1)"
+        assert check.evidence.endswith("/net/ipv4/conf/default/accept_redirects")
+    else:
+        assert check.actual == "0"
+    assert "net.ipv4.conf.default.accept_redirects=0" in check.remediation
+
+
+def test_the_forwarding_hint_turns_icmp_redirects_off_again(make_proc) -> None:
+    # Turning forwarding off makes the kernel accept ICMP redirects again.
+    checks = by_id(check_sysctl(make_proc(HARDENED_SYSCTL)))
+    hint = checks["sysctl.net.ipv4.ip_forward"].remediation
+    order = [
+        hint.index("net.ipv4.ip_forward=0"),
+        hint.index("net.ipv4.conf.all.accept_redirects=0"),
+        hint.index("net.ipv4.conf.default.accept_redirects=0"),
+    ]
+    assert order == sorted(order)
+    assert checks["sysctl.fs.suid_dumpable"].remediation == (
+        "sysctl -w fs.suid_dumpable=0 (persist in /etc/sysctl.d/99-deb-sec-audit.conf)"
+    )
+
+
 # ---------------------------------------------------------------- sshd
 
 

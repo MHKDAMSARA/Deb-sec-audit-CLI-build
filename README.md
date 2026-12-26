@@ -14,8 +14,8 @@ risk correlation and configuration drift detection, all in one small CLI.**
 
 Made by **Kemal Damsara** &lt;kemaldamsara2001@gmail.com&gt;.
 
-**Status:** finished and stable. The current release is 1.0.3, which fixes bugs found
-in 1.0.0 to 1.0.2. Later releases only fix reported bugs.
+**Status:** finished and stable. The current release is 1.0.4, which fixes bugs found
+in 1.0.0 to 1.0.3. Later releases only fix reported bugs.
 
 `deb-sec-audit scan` runs the native checks of the machine it is on.
 
@@ -209,23 +209,23 @@ On Windows and macOS, a different fact source feeds the same report model:
 Requires Python 3.11+ on Linux, Windows or macOS. deb-sec-audit is not published on
 PyPI: install it from the GitHub release or from the source code.
 
-**From the release.** Download `deb_sec_audit-1.0.3-py3-none-any.whl` and `SHA256SUMS`
-from the [1.0.3 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.3)
+**From the release.** Download `deb_sec_audit-1.0.4-py3-none-any.whl` and `SHA256SUMS`
+from the [1.0.4 release](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build/releases/tag/v1.0.4)
 into one folder. Check the wheel, then install it:
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 python3 -m venv .venv && . .venv/bin/activate
-pip install deb_sec_audit-1.0.3-py3-none-any.whl
+pip install deb_sec_audit-1.0.4-py3-none-any.whl
 deb-sec-audit --version
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.3-py3-none-any.whl -ErrorAction Stop).Hash   # prints the line only if the file is intact
+(Get-Content SHA256SUMS) -match (Get-FileHash deb_sec_audit-1.0.4-py3-none-any.whl -ErrorAction Stop).Hash   # prints the line only if the file is intact
 python -m venv .venv
-.venv\Scripts\pip install deb_sec_audit-1.0.3-py3-none-any.whl
+.venv\Scripts\pip install deb_sec_audit-1.0.4-py3-none-any.whl
 .venv\Scripts\Activate.ps1   # if PowerShell says running scripts is disabled, see below
 deb-sec-audit --version
 ```
@@ -241,13 +241,13 @@ first; it allows scripts in that window only. You can also skip activation and r
 The release files are built from the tagged commit by the
 [release workflow](.github/workflows/release.yml) on GitHub's runners. With the
 [GitHub CLI](https://cli.github.com/),
-`gh attestation verify deb_sec_audit-1.0.3-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
+`gh attestation verify deb_sec_audit-1.0.4-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build`
 proves which workflow and commit built the wheel.
 
 **With pipx**, straight from the release tag:
 
 ```bash
-pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.3
+pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.4
 ```
 
 **From the source code**, to read, test or change it:
@@ -487,7 +487,7 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.3
+      - run: pipx install git+https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build.git@v1.0.4
       - run: deb-sec-audit scan --sarif-out deb-sec-audit.sarif
       - uses: github/codeql-action/upload-sarif@v4
         with:
@@ -530,14 +530,19 @@ sudo ./remediate.sh --apply  # backs up to /var/backups/deb-sec-audit-<timestamp
 The script is written with mode `0750` and does the following:
 
 - writes sysctl fixes to `/etc/sysctl.d/99-deb-sec-audit.conf` and runs `sysctl --system`
-  (when it turns `ip_forward` off, it also sets `accept_redirects` to 0 again, because
-  the kernel turns ICMP redirects back on at that moment)
+  (when it turns `ip_forward` off, it also sets `accept_redirects` to 0 again for `all`
+  and `default`, because the kernel turns ICMP redirects back on at that moment; it does
+  not when the policy waived or switched off the `accept_redirects` control)
 - writes SSH fixes to `/etc/ssh/sshd_config.d/00-deb-sec-audit.conf`, but only when its
   `Include` comes before the directives being fixed; otherwise it prepends them to
   `sshd_config`
+- keeps the settings an earlier run wrote when it writes one of its drop-ins again,
+  except those for controls the policy now waives or switched off
 - runs `sshd -t`, and **restores the backup automatically** if validation fails
 - reloads `ssh.service` (Debian/Ubuntu) or `sshd.service` (RHEL/SUSE), whichever exists,
-  if it is running (an sshd started from a socket reads the new settings when it starts)
+  if it is running (an sshd started from a socket reads the new settings when it starts);
+  an sshd that runs another way, for example without systemd, gets a warning to restart
+  it by hand
 - Debian/Ubuntu: installs `unattended-upgrades` and writes the late-sorting APT drop-in
   `99zz-deb-sec-audit-auto-upgrades` (APT keeps the last value it reads)
 - RHEL family: installs `dnf-automatic` (or `dnf5-plugin-automatic`), sets
@@ -612,7 +617,7 @@ sudo ./remediate.sh --apply
 
 | Area | Controls |
 |------|----------|
-| Kernel (`/proc/sys`) | `kernel.randomize_va_space=2`, `kernel.yama.ptrace_scope>=1`, `net.ipv4.ip_forward=0`, `net.ipv4.conf.all.accept_redirects=0`, `net.ipv4.tcp_syncookies=1`, `net.ipv4.conf.all.rp_filter=1`, `fs.suid_dumpable=0` |
+| Kernel (`/proc/sys`) | `kernel.randomize_va_space=2`, `kernel.yama.ptrace_scope>=1`, `net.ipv4.ip_forward=0`, `net.ipv4.conf.all.accept_redirects=0` (and `default` = 0 when forwarding is off, because interfaces follow it), `net.ipv4.tcp_syncookies=1`, `net.ipv4.conf.all.rp_filter=1`, `fs.suid_dumpable=0` |
 | SSH | `PermitRootLogin no`, `PasswordAuthentication no`, `X11Forwarding no`, `PermitEmptyPasswords no`, `MaxAuthTries <= 4`, `ClientAliveInterval > 0`. See [SSH precedence](#ssh-precedence) for how values are resolved. |
 | Firewall | `ufw status` is active, `firewall-cmd --state` reports `running`, or `nft list ruleset` has an `input`/`prerouting` hook |
 | Privilege surface | SUID/SGID regular files in `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` that are not on the stock Debian/RHEL/SUSE/Alpine allowlist |
@@ -838,11 +843,11 @@ findings within and across tiers.
  ██║  ██║██╔══╝  ██╔══██╗    ╚════██║██╔══╝  ██║
  ██████╔╝███████╗██████╔╝    ███████║███████╗╚██████╗
  ╚═════╝ ╚══════╝╚═════╝     ╚══════╝╚══════╝ ╚═════╝
-      A U D I T   v1.0.3
+      A U D I T   v1.0.4
       Linux · Windows · macOS security auditor
       by Kemal Damsara <kemaldamsara2001@gmail.com>
 
-╭───────────────────────────────── deb-sec-audit 1.0.3 ──────────────────────────────────╮
+╭───────────────────────────────── deb-sec-audit 1.0.4 ──────────────────────────────────╮
 │ Host: web-01.example    OS: Rocky Linux 9.5 (Blue Onyx)    Family: rhel (rpm)          │
 │ OSV ecosystem: Rocky Linux:9    Machine: virtual machine                               │
 │ CIS hardening score: 61.5%  (16 pass / 10 fail / 6 skipped)  Kernel CIS: 57% (W_kern   │
@@ -880,7 +885,7 @@ Effective risk: CRITICAL=1  HIGH=8  MEDIUM=11  LOW=3   max R_eff: 8.7
 The same scan on Windows (excerpt):
 
 ```text
-╭──────────────────────────────── deb-sec-audit 1.0.3 ─────────────────────────────────╮
+╭──────────────────────────────── deb-sec-audit 1.0.4 ─────────────────────────────────╮
 │ Host: desk-01.example    OS: Windows 11 Pro 24H2 (build 26100.2605)                  │
 │ CIS-style hardening score: 87.0%  (20 pass / 3 fail / 0 skipped)                     │
 │ Microsoft patch level: 10.0.26100.2605  latest: 10.0.26100.3000 (KB5000300,          │

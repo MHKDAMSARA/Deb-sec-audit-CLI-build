@@ -1023,17 +1023,29 @@ def test_a_full_policy_path_for_another_computer_is_kept(
     target: str, policy: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # Made on Windows for Linux, the path must keep its / (not become \etc\dsa\...).
+    # The file is on the other computer, so this one does not try to read it.
     here_is = "linux" if target == "windows" else "windows"
     monkeypatch.setattr(cli_module, "current_system", lambda: here_is)
-    monkeypatch.setattr(cli_module, "_load_policy", lambda path: None)  # not on this host
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(
         app, ["schedule", "--for", target, "--policy", policy, "--out", "inst"]
     )
     assert result.exit_code == 0, result.output
+    assert "checks the policy file when it runs" in result.output
     script = (tmp_path / "inst").read_text(encoding="utf-8-sig")
     assert policy in script
     assert "\\etc\\" not in script and "\\Library\\" not in script
+
+
+def test_a_broken_policy_on_this_computer_is_not_scheduled(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bad.toml").write_text("[limits\n", encoding="utf-8")
+    result = CliRunner().invoke(app, ["schedule", "--policy", "bad.toml", "--out", "inst"])
+    assert result.exit_code == 3, result.output
+    assert "Invalid policy" in result.output
+    assert not (tmp_path / "inst").exists()
 
 
 @pytest.mark.parametrize("here", [True, False])

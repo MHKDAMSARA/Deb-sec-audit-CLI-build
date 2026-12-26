@@ -4,6 +4,67 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.4] - 2026-12-26
+
+A bug-fix release. Code reviews of the 1.0.3 changes and of these fixes found the
+problems below, and fixing them found the last one; two of the 1.0.3 fixes were not
+complete.
+
+### Fixed
+
+- When the Linux fix script turns ICMP redirects off, it now also sets
+  `net.ipv4.conf.default.accept_redirects` to 0. With IPv4 forwarding off, an interface
+  accepts redirects when `all` or its own value is 1, and interfaces follow `default`,
+  which is 1 unless someone changed it. So after 1.0.3 turned forwarding off on a Docker
+  host, the interfaces still accepted redirects while the scan showed PASS. The
+  `accept_redirects` check now also fails when forwarding is off and `default` is not 0,
+  and says so, for example `0 (default: 1)`.
+- The fix script no longer changes `accept_redirects` when the policy waived that
+  control or switched it off, also while the control passes (on a Docker host,
+  forwarding keeps it at 0). It only notes that turning forwarding off turns redirects
+  back on.
+- The advice that reports give for `ip_forward` now says to set `accept_redirects` to 0
+  again afterwards, in that order. Following the old advice turned ICMP redirects back
+  on.
+- When the fix script writes one of its drop-ins again (sysctl or SSH), it keeps the
+  settings an earlier run wrote there. Before, a later run with other failing controls
+  replaced the file, so an earlier fix such as `PermitRootLogin no` was undone at the next
+  reload or restart. Settings for controls the policy now waives or switched off are left
+  out, so that, for example, an earlier `ip_forward = 0` does not turn forwarding off on a
+  host that needs it. A `Match` block in the SSH drop-in is kept whole.
+- On a Linux host without systemd, such as a container or a SysV-init system, the fix
+  script now warns that sshd must be restarted by hand. 1.0.3 said that sshd was not
+  running and would read the new settings when it starts, while a running sshd kept the
+  old ones. The script also warns when sshd runs on a systemd host but not as its unit.
+- If the fix script cannot create `/run/sshd`, it logs a warning and goes on, so that
+  `sshd -t` runs and puts the backup back if the check fails. Before, the script stopped
+  right after changing the SSH settings, without checking them.
+- `schedule --for linux --policy /etc/dsa/policy.toml`, run on Windows, works now. 1.0.3
+  kept the path, but first tried to read the file on the Windows computer, did not find
+  it and stopped with exit code 3. A policy file for another computer is now checked when
+  the job runs there; a policy file for this computer is still checked first.
+- On Fedora and RHEL, a dry-run of the Linux fix script by a normal user no longer stops
+  at the SSH part with an error: only root can read `sshd_config` there. The script now
+  warns and goes on; run it with `sudo` (still a dry-run) to see the SSH changes.
+
+### Tests
+
+- New tests run the Linux fix script's dry-run in bash, and run the part that keeps an
+  earlier run's settings on sample files.
+
+### Check the download
+
+The release files are built from the tagged commit by the release workflow on GitHub's
+runners. In the folder with the downloaded files:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify deb_sec_audit-1.0.4-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build
+```
+
+Installation and use, including Windows: see the
+[README](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#installation).
+
 ## [1.0.3] - 2026-12-12
 
 A bug-fix release. The problems were found by code reviews of the changes and by

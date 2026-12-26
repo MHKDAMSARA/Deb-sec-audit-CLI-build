@@ -269,6 +269,57 @@ def test_scan_linux_path_reports_distro_family(
     assert not any(cid.startswith(("apparmor.", "apt.")) for cid in ids)
 
 
+def test_fix_script_leaves_a_waived_passing_control_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A Docker host: forwarding on, so ICMP redirects pass and the waiver for them does
+    # not change their status. Turning forwarding off must still leave them alone.
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
+    os_release = tmp_path / "os-release"
+    os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04"\n')
+    for key, value in {
+        "net/ipv4/ip_forward": "1",
+        "net/ipv4/conf/all/accept_redirects": "0",
+        "net/ipv4/conf/default/accept_redirects": "1",
+    }.items():
+        path = tmp_path / "proc" / "sys" / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{value}\n", encoding="utf-8")
+    policy = tmp_path / "org.toml"
+    policy.write_text(
+        '[[waivers]]\nid = "sysctl.net.ipv4.conf.all.accept_redirects"\n'
+        'reason = "lab router"\nexpires = 2099-01-01\n',
+        encoding="utf-8",
+    )
+    script = tmp_path / "remediate.sh"
+    result = CliRunner().invoke(
+        app,
+        [
+            "scan",
+            "--skip-cve",
+            "--no-sshd-t",
+            "--json",
+            "--os-release",
+            str(os_release),
+            "--proc-root",
+            str(tmp_path / "proc"),
+            "--sys-root",
+            str(tmp_path / "sys"),
+            "--policy",
+            str(policy),
+            "--remediate-out",
+            str(script),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    checks = {c["control_id"]: c for c in json.loads(result.output)["hardening"]["checks"]}
+    assert checks["sysctl.net.ipv4.conf.all.accept_redirects"]["status"] == "PASS"
+    text = script.read_text(encoding="utf-8")
+    assert "net.ipv4.ip_forward = 0" in text
+    assert "net.ipv4.conf.all.accept_redirects = 0" not in text
+    assert "accept_redirects is left as it is" in text
+
+
 def test_no_osv_data_distro_skips_cve_with_note(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

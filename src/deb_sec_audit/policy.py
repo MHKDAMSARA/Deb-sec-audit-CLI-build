@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import tomllib
+from collections.abc import Iterable
 from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime
 from fnmatch import fnmatchcase
@@ -42,6 +43,8 @@ from deb_sec_audit.hardening import FAIL, SKIP, WAIVED, HardeningReport, Limits
 
 #: A waiver expiring within this many days is flagged in the report.
 EXPIRY_WARNING_DAYS = 14
+#: The evidence of a control the policy switched off (it is reported as SKIP).
+DISABLED_EVIDENCE = "disabled by policy"
 #: Sane bounds for each limit (inclusive), so a typo cannot disable a control.
 LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
     "password_min_length": (1, 128),
@@ -213,6 +216,16 @@ class PolicyOutcome:
     expiring_soon: list[dict[str, Any]] = field(default_factory=list)
     unused: list[str] = field(default_factory=list)
 
+    def left_alone(self, control_ids: Iterable[str]) -> frozenset[str]:
+        """The controls a fix script must not change: switched off, or covered by a waiver
+        that has not expired, whether they fail now or not."""
+        return frozenset(
+            cid
+            for cid in control_ids
+            if self.policy.is_disabled(cid)
+            or any(w.matches(cid) and w.active(self.today) for w in self.policy.waivers)
+        )
+
     def notes(self) -> list[str]:
         out = []
         for item in self.expired:
@@ -263,7 +276,7 @@ def apply_policy(
                 p for p in policy.disabled if fnmatchcase(check.control_id.lower(), p.lower())
             )
             outcome.disabled.append(check.control_id)
-            checks.append(replace(check, status=SKIP, evidence="disabled by policy"))
+            checks.append(replace(check, status=SKIP, evidence=DISABLED_EVIDENCE))
             continue
         waiver = next((w for w in policy.waivers if w.matches(check.control_id)), None)
         if waiver is not None:
