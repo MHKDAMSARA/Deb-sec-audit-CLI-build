@@ -1,5 +1,3 @@
-"""AppArmor, unattended-upgrades and mount-hardening controls (all fixture-driven)."""
-
 from __future__ import annotations
 
 import json
@@ -29,8 +27,6 @@ from deb_sec_audit.hardening import (
 def by_id(results: list[CheckResult]) -> dict[str, CheckResult]:
     return {r.control_id: r for r in results}
 
-
-# ---------------------------------------------------------------- AppArmor
 
 PROFILES = """\
 /usr/sbin/cupsd (enforce)
@@ -92,7 +88,6 @@ def test_apparmor_no_sysfs_skips(tmp_path: Path) -> None:
 
 
 def test_apparmor_profiles_unreadable_skips_for_fixtures(tmp_path: Path) -> None:
-    # aa-status is only consulted for the live /sys tree, never for a fixture root.
     runner = FakeRunner({("aa-status",): ok('{"profiles": {"/usr/bin/man": "enforce"}}')})
     enforce = by_id(check_apparmor(make_sys(tmp_path, "Y"), runner=runner))["apparmor.enforce"]
     assert enforce.status == SKIP
@@ -110,9 +105,6 @@ def test_parse_aa_status_json_and_text() -> None:
     )
     assert parse_aa_status(text) == {"enforce": 10, "complain": 2}
     assert parse_aa_status("You do not have enough privilege to read the profile set.") is None
-
-
-# ---------------------------------------------------------------- unattended upgrades
 
 
 def test_parse_apt_conf_flat_nested_and_comments() -> None:
@@ -145,8 +137,8 @@ def test_apt_files_order_and_name_filter(tmp_path: Path) -> None:
             "apt.conf.d/20auto-upgrades": "",
             "apt.conf.d/50unattended-upgrades": "",
             "apt.conf.d/99-local.conf": "",
-            "apt.conf.d/20auto-upgrades.dpkg-old": "",  # ignored: wrong extension
-            "apt.conf.d/bad name": "",  # ignored: invalid character
+            "apt.conf.d/20auto-upgrades.dpkg-old": "",
+            "apt.conf.d/bad name": "",
             "apt.conf": "",
         },
     )
@@ -250,8 +242,6 @@ def test_apt_config_dump_parsing() -> None:
     assert apt_config_dump(FakeRunner({("apt-config",): CommandResult(100, "", "E")})) is None
 
 
-# ---------------------------------------------------------------- mounts
-
 MOUNTS = """\
 overlay / overlay rw,relatime 0 0
 proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0
@@ -268,7 +258,7 @@ def make_proc_mounts(tmp_path: Path, text: str) -> Path:
 
 def test_parse_proc_mounts_last_entry_wins_and_unescapes() -> None:
     mounts = parse_proc_mounts(MOUNTS)
-    assert "noexec" in mounts["/dev/shm"].options  # second (visible) mount wins
+    assert "noexec" in mounts["/dev/shm"].options
     assert mounts["/dev/shm"].line == 5
     assert "/mnt/lab data" in mounts
 

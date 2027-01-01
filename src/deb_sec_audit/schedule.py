@@ -1,17 +1,3 @@
-"""Installers that run ``deb-sec-audit monitor`` every day (``deb-sec-audit schedule``).
-
-Like the remediation scripts, every installer is **dry-run by default**: it prints what
-it would install. ``--apply`` (``-Apply`` on Windows) installs it as root or
-Administrator, and ``--remove`` (``-Remove``) uninstalls it and keeps the reports.
-
-* **Linux:** a systemd service and timer (``deb-sec-audit-monitor.timer``).
-* **macOS:** a launchd daemon in ``/Library/LaunchDaemons``.
-* **Windows:** a Task Scheduler task that runs as SYSTEM.
-
-The job runs as root or SYSTEM, because several controls need it (BitLocker detail,
-``sshd -T``, every socket owner).
-"""
-
 from __future__ import annotations
 
 import re
@@ -26,7 +12,6 @@ UNIT = "deb-sec-audit-monitor"
 LAUNCHD_LABEL = "io.github.mhkdamsara.deb-sec-audit.monitor"
 TASK_NAME = "deb-sec-audit daily scan"
 DOCS = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#scheduled-scans"
-#: Where each OS keeps the monitor's reports when no ``--state-dir`` is given.
 DEFAULT_STATE_DIR = {
     "linux": "/var/lib/deb-sec-audit",
     "darwin": "/Library/Application Support/deb-sec-audit",
@@ -45,7 +30,6 @@ class ScheduleError(ValueError):
 
 
 def parse_time(text: str) -> tuple[int, int]:
-    """``"03:00"`` -> ``(3, 0)``; 24-hour clock, local time of the computer."""
     match = _TIME.match(text.strip())
     if match is None:
         raise ScheduleError(f"--time must be HH:MM on a 24-hour clock, not {text!r}")
@@ -55,20 +39,13 @@ def parse_time(text: str) -> tuple[int, int]:
 def monitor_command(
     program: Sequence[str], state_dir: str, policy: str | None = None, extra: Sequence[str] = ()
 ) -> list[str]:
-    """The argv the scheduled job runs."""
     argv = [*program, "monitor", "--state-dir", state_dir]
     if policy:
         argv += ["--policy", policy]
     return [*argv, *extra]
 
 
-# --------------------------------------------------------------------------------------
-# Linux: systemd
-# --------------------------------------------------------------------------------------
-
-
 def _systemd_quote(arg: str) -> str:
-    """Quote one ExecStart argument (systemd unescapes C-style, and ``%`` is special)."""
     escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
     return f'"{escaped}"'
 
@@ -112,7 +89,7 @@ WantedBy=timers.target
         f'    log "would run: systemctl daemon-reload && systemctl enable --now {UNIT}.timer"',
         require="command -v systemctl >/dev/null 2>&1 || "
         'die "systemd not found: add this line to root\'s crontab instead: $CRON_LINE"',
-        install='printf \'%s\' "$SERVICE_TEXT" > "$SERVICE_FILE"\n'  # top level: no indent
+        install='printf \'%s\' "$SERVICE_TEXT" > "$SERVICE_FILE"\n'
         'printf \'%s\' "$TIMER_TEXT" > "$TIMER_FILE"\n'
         'chmod 0644 "$SERVICE_FILE" "$TIMER_FILE"\n'
         "systemctl daemon-reload\n"
@@ -122,11 +99,6 @@ WantedBy=timers.target
         '    rm -f "$SERVICE_FILE" "$TIMER_FILE"\n'
         "    systemctl daemon-reload",
     )
-
-
-# --------------------------------------------------------------------------------------
-# macOS: launchd
-# --------------------------------------------------------------------------------------
 
 
 def macos_script(argv: Sequence[str], hour: int, minute: int, state_dir: str) -> str:
@@ -181,7 +153,6 @@ def macos_script(argv: Sequence[str], hour: int, minute: int, state_dir: str) ->
 
 
 def _heredoc(name: str, text: str) -> str:
-    """Assign ``text`` to a bash variable verbatim (bash 3.2 safe: no ``$(cat <<...)``)."""
     return f"IFS= read -r -d '' {name} <<'TEXT_EOF' || true\n{text}TEXT_EOF\n"
 
 
@@ -243,13 +214,7 @@ chmod 0750 "$STATE_DIR"
 """
 
 
-# --------------------------------------------------------------------------------------
-# Windows: Task Scheduler
-# --------------------------------------------------------------------------------------
-
-
 def _windows_arguments(args: Sequence[str]) -> str:
-    """One command-line string (Windows quoting rules) for ``New-ScheduledTaskAction``."""
     out = []
     for arg in args:
         if arg and not re.search(r'[\s"]', arg):
@@ -336,7 +301,6 @@ Write-Log ('installed: Get-ScheduledTask -TaskName "' + $TaskName + '" shows the
 
 
 def generate(system: str, argv: Sequence[str], at: str, state_dir: str) -> tuple[str, str]:
-    """``(suggested file name, script)`` for ``system`` (linux, darwin, windows)."""
     hour, minute = parse_time(at)
     builders = {"linux": linux_script, "darwin": macos_script, "windows": windows_script}
     if system not in builders:

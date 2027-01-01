@@ -1,5 +1,3 @@
-"""The release helper scripts in .github/scripts (changelog notes, PyPI README links)."""
-
 from __future__ import annotations
 
 import importlib.util

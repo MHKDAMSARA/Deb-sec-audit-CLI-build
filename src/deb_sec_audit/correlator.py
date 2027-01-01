@@ -1,41 +1,3 @@
-"""Context-aware host risk correlator.
-
-Joins vulnerable packages (from :mod:`cve_scanner`) with listening sockets,
-systemd sandboxing and kernel hardening (from :mod:`hardening`). Every finding
-gets two complementary, fully deterministic ratings:
-
-**Policy tier** ``effective_risk`` (CRITICAL/HIGH/MEDIUM/LOW), used for gating
-(``--fail-on-critical``). Rules are applied in order:
-
-0. Any advisory known to be exploited in the wild (CISA KEV or the vendor's own
-   flag) -> ``CRITICAL``, whatever the exposure.
-1. Exposed (non-loopback bind) **and** not sandboxed -> ``CRITICAL``.
-2. Exposed **and** sandboxed -> advisory severity raised by one tier.
-3. Loopback-only **and** sandboxed -> ``LOW``.
-4. Loopback-only, not sandboxed -> advisory severity unchanged.
-5. No attributed listening socket -> advisory severity unchanged.
-
-``UNKNOWN`` advisory severity is treated as ``MEDIUM``. Sockets are attributed by
-process name or main PID (Linux packages) or by port (Windows components such as
-``Windows SMB Server`` -> 445).
-
-**Numeric score** ``effective_score``, used for ranking::
-
-    R_eff = min(10.0, S_base * W_net * W_sand * W_kern)
-
-* ``S_base``: the package's highest advisory base score (see
-  :attr:`PackageFinding.base_score`).
-* ``W_net``: 1.30 non-loopback listener, 1.00 local CLI/IPC (no listener),
-  0.50 loopback-only listener.
-* ``W_sand``: 0.70 strict systemd sandbox, 1.00 partial sandbox or no daemon,
-  1.25 unsandboxed (or unknown) active daemon.
-* ``W_kern``: linear from 0.85 (100% of kernel CIS controls pass) to 1.15 (0%),
-  rounded to 3 decimals; 1.00 when no kernel control could be evaluated.
-
-The product is computed in exact decimal arithmetic, capped at 10.0 and
-rounded half-up to one decimal, so results are reproducible by hand.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -59,8 +21,8 @@ W_SAND: dict[str, float] = {
     "none": 1.25,
     "unknown": 1.25,
 }
-W_KERN_BEST = 0.85  # 100% of kernel CIS controls pass
-W_KERN_WORST = 1.15  # 0% pass
+W_KERN_BEST = 0.85
+W_KERN_WORST = 1.15
 
 NET_LABEL = {
     "public": "non-loopback listener",
@@ -78,14 +40,6 @@ SAND_LABEL = {
 
 @dataclass(frozen=True)
 class ServiceProfile:
-    """Maps package (or Windows component) name patterns to services and sockets.
-
-    ``units`` lists the Debian-style systemd name first, then RHEL/SUSE-style names
-    (Windows: the service name). Sockets are attributed by process name, or by
-    ``ports`` for Windows components that run in shared or kernel processes.
-    Patterns match case-insensitively on every OS.
-    """
-
     units: tuple[str, ...]
     processes: frozenset[str]
     source_patterns: tuple[str, ...]
@@ -144,9 +98,6 @@ def _windows(service: str, ports: set[int], *patterns: str) -> ServiceProfile:
     return ServiceProfile((service,), frozenset(), patterns, frozenset(ports))
 
 
-#: Windows components (from Microsoft CVE titles) that serve the network, by port.
-#: Client-side components (``Windows SMB Client``, ``Remote Desktop Client``) are
-#: deliberately absent: a listening port says nothing about them.
 WINDOWS_SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
     _windows(
         "LanmanServer",
@@ -195,17 +146,11 @@ WINDOWS_SERVICE_PROFILES: tuple[ServiceProfile, ...] = (
 )
 
 
-# --------------------------------------------------------------------------------------
-# Numeric risk score
-# --------------------------------------------------------------------------------------
-
-
 def _dec(value: float) -> Decimal:
     return Decimal(repr(value))
 
 
 def kernel_weight(pass_ratio: float | None) -> float:
-    """``W_kern``: 0.85 at 100% kernel CIS pass, 1.15 at 0%, 1.00 if unknown."""
     if pass_ratio is None:
         return 1.0
     ratio = min(Decimal(1), max(Decimal(0), _dec(pass_ratio)))
@@ -214,15 +159,9 @@ def kernel_weight(pass_ratio: float | None) -> float:
 
 
 def risk_score(s_base: float, w_net: float, w_sand: float, w_kern: float) -> float:
-    """``min(10.0, S_base * W_net * W_sand * W_kern)`` in exact decimals, half-up to 0.1."""
     product = _dec(s_base) * _dec(w_net) * _dec(w_sand) * _dec(w_kern)
     capped = min(Decimal(10), product)
     return float(capped.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
-
-
-# --------------------------------------------------------------------------------------
-# Results
-# --------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -232,7 +171,7 @@ class CorrelatedRisk:
     source: str
     advisory_severity: str
     effective_risk: str
-    exposure: str  # "public" | "loopback" | "none"
+    exposure: str
     sandboxed: bool | None
     unit: str | None
     sockets: tuple[str, ...]
@@ -253,12 +192,6 @@ class CorrelatedRisk:
 
     @property
     def score_breakdown(self) -> str:
-        """Human-checkable arithmetic, e.g. ``5.5 x 1.30 x 1.25 x 0.979 = 8.7498125 -> 8.7``.
-
-        The product is exact (the factors have at most three decimals), so rounding it
-        half-up to one decimal gives the score shown. A rounded product (``8.750``)
-        would round to a different score than the one reported.
-        """
         product = _dec(self.base_score) * _dec(self.w_net) * _dec(self.w_sand) * _dec(self.w_kern)
         raw = format(product, "f")
         if "." in raw:
@@ -330,13 +263,7 @@ class CorrelationResult:
         }
 
 
-# --------------------------------------------------------------------------------------
-# Policy tier
-# --------------------------------------------------------------------------------------
-
-
 def base_risk(severity: str) -> str:
-    """Map advisory severity to a risk tier; ``UNKNOWN`` is treated as ``MEDIUM``."""
     return severity if severity in RISK_ORDER else "MEDIUM"
 
 
@@ -351,7 +278,6 @@ def rate(
     *,
     unknown_sandbox: str = "systemd data unavailable",
 ) -> tuple[str, str]:
-    """Return ``(effective_risk, context_note)`` for one exposure context."""
     base = base_risk(advisory_severity)
     sev_label = advisory_severity if advisory_severity in RISK_ORDER else "UNKNOWN (as MEDIUM)"
     sandbox_word = {
@@ -384,11 +310,6 @@ def rate(
     return base, f"No listening socket attributed to this package. Rated at {sev_label}."
 
 
-# --------------------------------------------------------------------------------------
-# Correlation
-# --------------------------------------------------------------------------------------
-
-
 def _profile_for(finding: PackageFinding) -> ServiceProfile | None:
     profiles = WINDOWS_SERVICE_PROFILES if finding.resolution == "msrc" else SERVICE_PROFILES
     for profile in profiles:
@@ -418,7 +339,6 @@ def _attributed_sockets(
     ]
 
 
-#: Why service sandboxing is unknown, per OS (Linux: systemd was not queryable).
 UNKNOWN_SANDBOX = {
     "linux": "systemd data unavailable",
     "windows": "not assessed on Windows",
@@ -435,9 +355,9 @@ def _sandbox_level(
     if service is not None:
         return service.sandbox_level
     if not listening:
-        return "n/a"  # library / CLI: no running daemon attributed
+        return "n/a"
     if systemd_available and profile is not None:
-        return "none"  # known daemon listening outside its (inactive) systemd unit
+        return "none"
     return "unknown"
 
 
@@ -449,13 +369,6 @@ def correlate(
     kernel_pass_ratio: float | None = None,
     platform: str = "linux",
 ) -> CorrelationResult:
-    """Correlate CVE findings with exposure, sandboxing and kernel posture.
-
-    ``services=None`` means systemd data was unavailable (sandboxing unknown);
-    an empty sequence means systemd was queried and no monitored unit is active.
-    ``kernel_pass_ratio`` is the fraction of kernel (sysctl) controls that passed.
-    ``platform`` (``linux``, ``windows``, ``darwin``) only changes the wording.
-    """
     unknown_sandbox = UNKNOWN_SANDBOX.get(platform, UNKNOWN_SANDBOX["linux"])
     by_unit = {s.unit: s for s in services or ()}
     w_kern = kernel_weight(kernel_pass_ratio)
@@ -484,7 +397,7 @@ def correlate(
         elif services is None or profile is None:
             sandboxed = None
         else:
-            sandboxed = False  # systemd present but unit not active/managed
+            sandboxed = False
 
         level = _sandbox_level(service, profile, bool(attributed), services is not None)
         s_base = finding.base_score

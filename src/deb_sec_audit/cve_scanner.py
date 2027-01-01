@@ -1,21 +1,3 @@
-"""Distro-aware CVE scanner backed by the OSV.dev API and a local SQLite cache.
-
-Linux distributions publish OSV advisories against **source** packages, so every
-installed binary package is resolved to its canonical source name and version
-before querying OSV:
-
-* dpkg (Debian, Ubuntu): ``${source:Package}`` / ``${source:Version}``;
-* rpm (RHEL, Rocky, AlmaLinux, SUSE, openSUSE, Azure Linux, Mageia, openEuler):
-  the ``SOURCERPM`` name with the package's ``[epoch:]version-release``;
-* apk (Alpine, Wolfi, Chainguard): the ``o:`` origin from the installed database.
-
-The binary name/version is used only when no source is known. A distribution may
-span several OSV ecosystems (RHEL ``baseos`` + ``appstream``, SLES modules);
-results are unioned. Advisories are attached back to every binary package built
-from a source and de-duplicated per binary package, so backports are never missed
-or double-counted.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,7 +28,6 @@ RPM_QUERYFORMAT = "%{NAME}\\t%{EPOCHNUM}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\t%
 APK_INSTALLED_DB = Path("/lib/apk/db/installed")
 
 SEVERITY_ORDER: dict[str, int] = {"UNKNOWN": 0, "LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
-#: Numeric stand-in for a severity label: the midpoint of its CVSS v3 band.
 BAND_MIDPOINT: dict[str, float] = {
     "LOW": 2.0,
     "MEDIUM": 5.5,
@@ -56,20 +37,13 @@ BAND_MIDPOINT: dict[str, float] = {
 }
 _CVE_RE = re.compile(r"CVE-\d{4}-\d{4,}")
 _DPKG_STATUS_RE = re.compile(r"^(unknown|install|hold|deinstall|purge) (ok|reinstreq) [a-z-]+$")
-#: dpkg "want" states whose packages are present on disk when installed.
 _INSTALLED_WANTS = frozenset({"install", "hold"})
 
 Clock = Callable[[], float]
 
-# --------------------------------------------------------------------------------------
-# Data model
-# --------------------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class InstalledPackage:
-    """An installed binary package and the source package it was built from."""
-
     name: str
     version: str
     source: str = ""
@@ -77,7 +51,6 @@ class InstalledPackage:
 
     @property
     def osv_name(self) -> str:
-        """Name queried in OSV: the source package, else the binary package."""
         return self.source or self.name
 
     @property
@@ -86,24 +59,11 @@ class InstalledPackage:
 
     @property
     def resolution(self) -> str:
-        """``source`` when dpkg reported a source package, else ``binary`` (fallback)."""
         return "source" if self.source else "binary"
 
 
 @dataclass(frozen=True)
 class Vulnerability:
-    """A normalised advisory (OSV, Microsoft or Apple).
-
-    ``severity_source`` records where the label came from (``distro``, ``vendor``,
-    ``cvss``, ``database``, ``inherited`` or ``none``). ``score`` is set only when the
-    label was derived from a numeric CVSS score; otherwise :attr:`base_score` uses the
-    label's band midpoint, so the number and the label always agree.
-
-    ``exploited`` marks advisories known to be exploited in the wild (CISA KEV or the
-    vendor's own flag); ``fixed_in`` names the update that fixes it and ``url`` its
-    advisory page, when the source provides them.
-    """
-
     id: str
     severity: str = "UNKNOWN"
     cves: tuple[str, ...] = ()
@@ -154,8 +114,6 @@ class Vulnerability:
 
 @dataclass(frozen=True)
 class PackageFinding:
-    """Advisories affecting one installed binary package (deduplicated by ID)."""
-
     package: str
     version: str
     source: str
@@ -171,7 +129,6 @@ class PackageFinding:
 
     @property
     def base_score(self) -> float:
-        """``S_base``: highest base score among *rated* advisories (5.5 if none are rated)."""
         rated = [v.base_score for v in self.vulnerabilities if v.severity != "UNKNOWN"]
         return max(rated) if rated else BAND_MIDPOINT["UNKNOWN"]
 
@@ -195,12 +152,6 @@ class PackageFinding:
 
 @dataclass
 class OSPatchStatus:
-    """Patch level of the operating system itself (Windows and macOS scans).
-
-    ``installed`` and ``latest`` are build or version strings; ``missing_updates``
-    names the updates that would fix the reported CVEs, newest first.
-    """
-
     vendor: str
     product: str
     installed: str
@@ -212,8 +163,6 @@ class OSPatchStatus:
     supported: bool | None = None
     undetermined: int = 0
     data_sources: list[str] = field(default_factory=list)
-    #: The comparison with the vendor's releases finished, from live or cached data.
-    #: False when the data was unavailable: then "up to date" cannot be claimed.
     determined: bool = False
 
     @property
@@ -250,27 +199,22 @@ class CVEScanResult:
     offline: bool = False
     errors: list[str] = field(default_factory=list)
     resolution_counts: dict[str, int] = field(default_factory=dict)
-    #: ``osv`` (Linux packages), ``msrc`` (Windows) or ``apple`` (macOS).
     source: str = "osv"
     os_patch: OSPatchStatus | None = None
-    #: Informational messages (``errors`` mark an incomplete scan; notes do not).
     notes: list[str] = field(default_factory=list)
 
     @property
     def exploited_cves(self) -> list[str]:
-        """CVE identifiers known to be exploited in the wild, across all findings."""
         return sorted(
             {c for f in self.findings for v in f.vulnerabilities if v.exploited for c in v.cves}
         )
 
     @property
     def vulnerability_count(self) -> int:
-        """Advisory/package pairs (each advisory counted once per binary package)."""
         return sum(len(f.vulnerabilities) for f in self.findings)
 
     @property
     def unique_cves(self) -> int:
-        """Distinct CVE identifiers across the host."""
         return len({c for f in self.findings for c in f.cves})
 
     def severity_counts(self) -> dict[str, int]:
@@ -303,13 +247,7 @@ class CVEScanResult:
         }
 
 
-# --------------------------------------------------------------------------------------
-# OS detection & package inventory
-# --------------------------------------------------------------------------------------
-
-
 def parse_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
-    """Parse an os-release file; falls back to /usr/lib/os-release; ``{}`` if absent."""
     candidates = [path]
     if path == Path("/etc/os-release"):
         candidates.append(Path("/usr/lib/os-release"))
@@ -333,25 +271,11 @@ def parse_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
 
 
 def detect_ecosystem(os_release: dict[str, str]) -> str | None:
-    """Primary OSV ecosystem for an os-release mapping (see :mod:`platforms`).
-
-    ``Ubuntu:22.04:LTS``, ``Debian:12``, ``Rocky Linux:9``, ``Alpine:v3.21``, ...;
-    ``None`` when OSV publishes no data for the distribution.
-    """
     ecosystems = detect_ecosystems(os_release)
     return ecosystems[0] if ecosystems else None
 
 
 def parse_dpkg_output(text: str) -> list[InstalledPackage]:
-    """Parse tab-separated ``dpkg-query`` output into installed packages.
-
-    The status column is located by content, so the v0.2 layout
-    (``Package Version source:Package source:Version Status``), the v0.1 layout
-    (``Package Version Status source:Package source:Version``) and the plain
-    3-column layout (``Package Version Status``) are all accepted. Rows whose
-    status is ``install ok installed`` or ``hold ok installed`` are kept (held
-    packages are installed and are the likeliest to miss security updates).
-    """
     packages: dict[str, InstalledPackage] = {}
     for line in text.splitlines():
         cols = [c.strip() for c in line.split("\t")]
@@ -374,13 +298,11 @@ def parse_dpkg_output(text: str) -> list[InstalledPackage]:
 
 
 def _rpm_evr(epoch: str, version: str, release: str) -> str:
-    """``[epoch:]version-release`` exactly as OSV's RPM ecosystems spell versions."""
     evr = f"{version}-{release}" if release and release != "(none)" else version
     return f"{epoch}:{evr}" if epoch.isdigit() and int(epoch) > 0 else evr
 
 
 def source_rpm_name(sourcerpm: str) -> str:
-    """``openssl-3.0.7-25.el9_3.src.rpm`` -> ``openssl``; ``""`` if not a source RPM name."""
     for suffix in (".src.rpm", ".nosrc.rpm"):
         if sourcerpm.endswith(suffix):
             parts = sourcerpm[: -len(suffix)].rsplit("-", 2)
@@ -389,12 +311,6 @@ def source_rpm_name(sourcerpm: str) -> str:
 
 
 def parse_rpm_output(text: str) -> list[InstalledPackage]:
-    """Parse ``rpm -qa --qf RPM_QUERYFORMAT`` output.
-
-    Versions keep a non-zero epoch (``1:3.0.7-25.el9``): without it every package
-    with an epoch would compare as older than its fixes. Distinct installed
-    versions of one name (e.g. several kernels) are all kept.
-    """
     packages: dict[tuple[str, str], InstalledPackage] = {}
     for line in text.splitlines():
         cols = [c.strip() for c in line.split("\t")]
@@ -410,7 +326,6 @@ def parse_rpm_output(text: str) -> list[InstalledPackage]:
 
 
 def parse_apk_installed(text: str) -> list[InstalledPackage]:
-    """Parse Alpine's ``/lib/apk/db/installed`` (``P:`` name, ``V:`` version, ``o:`` origin)."""
     packages: dict[tuple[str, str], InstalledPackage] = {}
     for block in re.split(r"\n\s*\n", text):
         fields: dict[str, str] = {}
@@ -432,7 +347,6 @@ def list_installed_packages(
     manager: str = "dpkg",
     apk_db: Path = APK_INSTALLED_DB,
 ) -> list[InstalledPackage] | None:
-    """Installed packages from ``dpkg``, ``rpm`` or ``apk``; ``None`` if unavailable."""
     if manager == "dpkg":
         result = runner(["dpkg-query", "-W", "-f=" + DPKG_FORMAT])
         return parse_dpkg_output(result.stdout) if result is not None and result.ok else None
@@ -446,10 +360,6 @@ def list_installed_packages(
             return None
     return None
 
-
-# --------------------------------------------------------------------------------------
-# Severity normalisation
-# --------------------------------------------------------------------------------------
 
 _CVSS3_WEIGHTS: dict[str, dict[str, float]] = {
     "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2},
@@ -469,7 +379,6 @@ def _roundup(value: float) -> float:
 
 
 def cvss3_base_score(vector: str) -> float | None:
-    """Compute a CVSS v3.0/3.1 base score from its vector string."""
     if not vector.startswith("CVSS:3"):
         return None
     metrics = dict(part.split(":", 1) for part in vector.split("/")[1:] if ":" in part)
@@ -536,10 +445,6 @@ def _best_cvss3(record: dict[str, Any]) -> float | None:
 
 
 def extract_severity_details(record: dict[str, Any]) -> tuple[str, str, float | None]:
-    """Return ``(label, source, best_cvss3)`` using a fixed precedence.
-
-    distro rating (Ubuntu priority / Debian urgency) > CVSS v3 > database_specific.
-    """
     cvss = _best_cvss3(record)
     for entry in record.get("severity") or []:
         if str(entry.get("type", "")).lower() == "ubuntu":
@@ -565,7 +470,6 @@ def extract_severity_details(record: dict[str, Any]) -> tuple[str, str, float | 
 
 
 def extract_severity(record: dict[str, Any]) -> str:
-    """Deterministic severity label: distro rating > CVSS v3 > database_specific."""
     return extract_severity_details(record)[0]
 
 
@@ -591,11 +495,6 @@ def normalize_vulnerability(record: dict[str, Any]) -> Vulnerability:
 
 
 def trim_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Keep only the OSV fields normalisation reads (drops bulky version ranges).
-
-    Storing trimmed *raw* records means future normalisation changes never
-    require refetching from OSV.
-    """
     out: dict[str, Any] = {
         k: record[k]
         for k in ("id", "modified", "summary", "aliases", "upstream", "related", "severity")
@@ -621,17 +520,7 @@ def trim_record(record: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-# --------------------------------------------------------------------------------------
-# SQLite cache
-# --------------------------------------------------------------------------------------
-
-
 def default_cache_path(platform: str | None = None) -> Path:
-    """Per-OS cache location (``DEB_SEC_AUDIT_CACHE_DB`` overrides everywhere).
-
-    Linux ``$XDG_CACHE_HOME`` or ``~/.cache``; macOS ``~/Library/Caches``;
-    Windows ``%LOCALAPPDATA%``.
-    """
     override = os.environ.get("DEB_SEC_AUDIT_CACHE_DB")
     if override:
         return Path(override)
@@ -648,15 +537,6 @@ def default_cache_path(platform: str | None = None) -> Path:
 
 
 class LocalOSVCache:
-    """SQLite cache of per-package advisory ID lists, trimmed OSV records and feeds.
-
-    Schema v2 stores raw (trimmed) records and normalises them on read; the v0.1
-    ``vuln_cache`` table of pre-normalised payloads is dropped on open, and its
-    records are refetched by the next online scan. Schema v3 adds ``feed_cache``:
-    trimmed JSON from the Windows and macOS advisory sources (Microsoft Security
-    Update Guide, SOFA, CISA KEV, CVE records), keyed by feed and key.
-    """
-
     def __init__(
         self,
         path: Path | None = None,
@@ -701,7 +581,6 @@ class LocalOSVCache:
         )
         self._conn.commit()
 
-    # -- lifecycle ------------------------------------------------------------------
     def close(self) -> None:
         self._conn.close()
 
@@ -711,7 +590,6 @@ class LocalOSVCache:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    # -- package entries ------------------------------------------------------------
     def _fresh(self, fetched_at: float) -> bool:
         return (self.clock() - fetched_at) < self.ttl_seconds
 
@@ -730,7 +608,6 @@ class LocalOSVCache:
     def load_ecosystem(
         self, ecosystem: str, *, allow_stale: bool = False
     ) -> dict[tuple[str, str], list[str]]:
-        """Bulk-load all entries for an ecosystem (fast path for large inventories)."""
         out: dict[tuple[str, str], list[str]] = {}
         for package, version, vuln_ids, fetched_at in self._conn.execute(
             "SELECT package, version, vuln_ids, fetched_at FROM package_cache WHERE ecosystem=?",
@@ -752,9 +629,7 @@ class LocalOSVCache:
     def put_package(self, ecosystem: str, package: str, version: str, ids: list[str]) -> None:
         self.put_packages(ecosystem, [(package, version, ids)])
 
-    # -- vulnerability records ------------------------------------------------------
     def get_vulns(self, ids: Iterable[str]) -> dict[str, Vulnerability]:
-        """Normalised advisories for the cached subset of ``ids``."""
         wanted = sorted(set(ids))
         out: dict[str, Vulnerability] = {}
         for start in range(0, len(wanted), 500):
@@ -767,7 +642,6 @@ class LocalOSVCache:
         return out
 
     def put_records(self, records: Iterable[dict[str, Any]]) -> None:
-        """Store raw OSV records (trimmed to the fields normalisation reads)."""
         now = self.clock()
         rows = []
         for record in records:
@@ -789,13 +663,7 @@ class LocalOSVCache:
         )
         self._conn.commit()
 
-    # -- advisory feeds (Windows / macOS) -------------------------------------------
     def get_feeds(self, feed: str, keys: Iterable[str]) -> dict[str, tuple[Any, float]]:
-        """``{key: (payload, fetched_at)}`` for the cached subset of ``keys``.
-
-        Freshness is the caller's decision: feeds differ (a Microsoft release month
-        is keyed by its revision date, CVE records age out after a week).
-        """
         wanted = sorted(set(keys))
         out: dict[str, tuple[Any, float]] = {}
         for start in range(0, len(wanted), 500):
@@ -824,12 +692,9 @@ class LocalOSVCache:
         self.put_feeds(feed, [(key, payload)])
 
     def fresh(self, fetched_at: float, max_age: float | None = None) -> bool:
-        """True when an entry fetched at ``fetched_at`` is younger than ``max_age``
-        (default: the cache TTL)."""
         limit = self.ttl_seconds if max_age is None else max_age
         return (self.clock() - fetched_at) < limit
 
-    # -- maintenance ----------------------------------------------------------------
     def stats(self) -> dict[str, Any]:
         now = self.clock()
         cutoff = now - self.ttl_seconds
@@ -883,14 +748,7 @@ class LocalOSVCache:
         return int(removed)
 
 
-# --------------------------------------------------------------------------------------
-# OSV client
-# --------------------------------------------------------------------------------------
-
-
 class OSVClient:
-    """Minimal synchronous OSV.dev API client."""
-
     def __init__(
         self,
         base_url: str = OSV_API,
@@ -918,7 +776,6 @@ class OSVClient:
         self.close()
 
     def query_batch(self, queries: Sequence[dict[str, Any]]) -> list[list[dict[str, str]]]:
-        """POST ``/querybatch`` in chunks of :data:`BATCH_SIZE`, following page tokens."""
         results: list[list[dict[str, str]]] = []
         for start in range(0, len(queries), BATCH_SIZE):
             chunk = list(queries[start : start + BATCH_SIZE])
@@ -949,7 +806,6 @@ class OSVClient:
         return dict(response.json())
 
     def get_vulns(self, ids: Sequence[str]) -> tuple[list[dict[str, Any]], list[str]]:
-        """Fetch several records concurrently; returns (records, error messages)."""
         records: list[dict[str, Any]] = []
         errors: list[str] = []
 
@@ -968,11 +824,6 @@ class OSVClient:
         return records, errors
 
 
-# --------------------------------------------------------------------------------------
-# Scanner
-# --------------------------------------------------------------------------------------
-
-
 def scan_packages(
     packages: Sequence[InstalledPackage],
     ecosystems: str | Sequence[str],
@@ -981,16 +832,8 @@ def scan_packages(
     client: OSVClient | None = None,
     offline: bool = False,
 ) -> CVEScanResult:
-    """Resolve advisories for ``packages`` using the cache first, then OSV for misses.
-
-    Each unique ``(osv_name, osv_version)`` pair is queried once per ecosystem and the
-    advisory IDs are unioned across ecosystems; they are attached to every binary
-    package built from that source. In ``offline`` mode no network client is used,
-    stale cache entries are accepted and never-cached sources are counted in
-    ``uncached``.
-    """
     ecos = [ecosystems] if isinstance(ecosystems, str) else list(dict.fromkeys(ecosystems))
-    unique = {(p.name, p.version): p for p in packages}  # one entry per installed package
+    unique = {(p.name, p.version): p for p in packages}
     pkgs = [unique[key] for key in sorted(unique)]
     result = CVEScanResult(
         ecosystem=ecos[0] if ecos else None,
@@ -1005,7 +848,7 @@ def scan_packages(
     keys = sorted({(p.osv_name, p.osv_version) for p in pkgs})
 
     resolved: dict[tuple[str, str], set[str]] = {key: set() for key in keys}
-    misses: list[tuple[str, str, str]] = []  # (ecosystem, name, version)
+    misses: list[tuple[str, str, str]] = []
     for eco in ecos:
         cached = cache.load_ecosystem(eco, allow_stale=offline)
         for key in keys:
@@ -1029,7 +872,6 @@ def scan_packages(
                 _fetch_misses(misses, cache, client, resolved, known_vulns, result)
             all_ids = {vid for ids in resolved.values() for vid in ids}
             known_vulns.update(cache.get_vulns(all_ids - known_vulns.keys()))
-            # Backfill advisory details that a previous run failed to fetch.
             backfill = sorted(all_ids - known_vulns.keys())
             if backfill:
                 records, errors = client.get_vulns(backfill)
@@ -1067,8 +909,6 @@ def scan_packages(
 
 
 def inherit_notice_severity(vulns: Sequence[Vulnerability]) -> list[Vulnerability]:
-    """Give severity-less notices (e.g. ``USN-*``, ``DSA-*``) the severity and score
-    of the highest-rated sibling advisory for the same package sharing a CVE ID."""
     best_for_cve: dict[str, Vulnerability] = {}
     for v in vulns:
         if v.severity == "UNKNOWN":

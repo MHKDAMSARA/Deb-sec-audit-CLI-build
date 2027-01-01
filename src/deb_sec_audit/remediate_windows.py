@@ -1,24 +1,3 @@
-"""Dry-run-by-default PowerShell remediation script for Windows findings.
-
-The generated ``remediate.ps1`` (Windows PowerShell 5.1 or PowerShell 7):
-
-* only prints what it would do unless it is run with ``-Apply``;
-* refuses to apply changes outside an elevated (Run as administrator) PowerShell on
-  Windows (the dry-run also works in PowerShell 7 on Linux or macOS, for review);
-* saves everything it changes under ``%ProgramData%\\deb-sec-audit\\backups\\<timestamp>\\``
-  first, readable by Administrators and SYSTEM only:
-  * registry keys (``reg.exe export``)
-  * the firewall policy (``netsh advfirewall export``)
-  * the local security policy (``secedit /export``)
-* carries on when a step fails, counts the warnings, and says when a restart is needed.
-
-Some findings are only listed for manual review: BitLocker, Secure Boot, memory
-integrity, Tamper Protection, installing updates, the built-in Administrator account
-and third-party antivirus. Changing those blindly can lock people out or leave a machine
-unable to boot. The output is deterministic and ASCII; it is written with a UTF-8 BOM
-and CRLF line endings, as Windows PowerShell 5.1 expects.
-"""
-
 from __future__ import annotations
 
 import re
@@ -31,10 +10,6 @@ from deb_sec_audit.cve_scanner import OSPatchStatus
 from deb_sec_audit.hardening import DEFAULT_LIMITS, FAIL, CheckResult, Limits
 from deb_sec_audit.patch_advice import OS_UPDATES_ID, os_update_advice, os_update_comments
 
-#: PowerShell function for the folders the scripts keep private (backups, reports).
-#: Every user may create folders in ``C:\ProgramData``, so another user could create
-#: one of ours first, or put a link (junction) in its place, to read the files or to
-#: redirect what an administrator or SYSTEM writes and deletes there. It refuses both.
 PROTECT_FOLDER = r"""
 # Administrators (S-1-5-32-544) and SYSTEM (S-1-5-18) only. A folder that someone else
 # created first, or a link in its place, could expose the files or redirect what is
@@ -180,24 +155,17 @@ _RULE = "# " + "=" * 78
 
 
 def _hive(key: str) -> str:
-    """``HKLM\\...`` -> ``HKEY_LOCAL_MACHINE\\...`` (accepted by reg.exe and the provider)."""
     return "HKEY_LOCAL_MACHINE" + key[4:] if key.startswith("HKLM\\") else key
 
 
-#: PowerShell ends a single-quoted string at ' and also at the curly single quotes.
 _SINGLE_QUOTE = re.compile("['\u2018\u2019\u201a\u201b]")
 
 
 def quote(text: str) -> str:
-    """A PowerShell single-quoted string literal (no expansion).
-
-    Each quote character is doubled, which PowerShell reads as that one character.
-    """
     return "'" + _SINGLE_QUOTE.sub(lambda m: m.group(0) * 2, text) + "'"
 
 
 def _section(title: str, checks: Sequence[CheckResult], handled: set[str]) -> list[str]:
-    """Section banner listing the findings it fixes (recorded in ``handled``)."""
     lines = ["", _RULE, f"# {title}", _RULE]
     for check in checks:
         handled.add(check.control_id)
@@ -213,7 +181,6 @@ def _step(description: str, body: Sequence[str]) -> list[str]:
 
 
 def _uses_defender(check: CheckResult) -> bool:
-    """Defender is the antivirus to fix (not passive behind another registered product)."""
     return (
         check.evidence.startswith("Get-MpComputerStatus")
         and "passive" not in str(check.actual).lower() + check.evidence.lower()
@@ -333,11 +300,9 @@ def _smb(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
 
 
 def _registry_fixes(failed: dict[str, CheckResult], handled: set[str]) -> list[str]:
-    """RDP NLA, UAC, LSA protection and WDigest: one DWORD each."""
-    fixes: list[tuple[str, str, str, int, bool]] = []  # control, key, name, value, restart
+    fixes: list[tuple[str, str, str, int, bool]] = []
     rdp = failed.get(win.RDP_NLA.control_id)
     if rdp is not None:
-        # A Group Policy value wins over the RDP-Tcp listener value, so fix it where it is set.
         key = win.TS_POLICY_KEY if rdp.location == win.TS_POLICY_KEY else win.RDP_TCP_KEY
         fixes.append((rdp.control_id, key, "UserAuthentication", 1, False))
     for spec, name, value, restart in (
@@ -457,12 +422,6 @@ def generate_powershell_script(
     patch: OSPatchStatus | None = None,
     limits: Limits = DEFAULT_LIMITS,
 ) -> str:
-    """Render ``remediate.ps1`` for the failed Windows checks (deterministic output).
-
-    ``patch`` adds the missing Windows security updates to the manual list; ``limits``
-    are the policy thresholds (password length, lockout threshold) to set.
-    Waived controls are not failures, so they are never changed.
-    """
     failed = {c.control_id: c for c in checks if c.status == FAIL}
     handled: set[str] = set()
     sections: list[str] = []

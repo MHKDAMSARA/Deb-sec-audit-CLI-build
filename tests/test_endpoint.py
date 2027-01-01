@@ -1,5 +1,3 @@
-"""Laptop and desktop controls for Linux (endpoint.py), on synthetic /proc, /sys and /etc."""
-
 from __future__ import annotations
 
 import sys
@@ -45,13 +43,8 @@ DESKTOP_FORM = FormFactor(DESKTOP, "DMI chassis type 3 (Desktop)")
 GNOME, CINNAMON, MATE = GSETTINGS_DESKTOPS
 ALICE = DesktopUser("alice", 1000, "/home/alice", True)
 
-# --------------------------------------------------------------------------------------
-# Fixtures
-# --------------------------------------------------------------------------------------
-
 
 def mountinfo(*lines: tuple[str, str, str, str]) -> str:
-    """(major:minor, mount point, fstype, source) -> /proc/self/mountinfo text."""
     return "".join(
         f"{20 + i} 1 {dev} / {point} rw,relatime shared:{i} - {fstype} {source} rw\n"
         for i, (dev, point, fstype, source) in enumerate(lines)
@@ -77,7 +70,6 @@ def block(
 
 
 def lvm_on_luks(sys_root: Path) -> None:
-    """The layout of Ubuntu's "encrypt the disk" install: ext4 on LVM on LUKS2."""
     block(sys_root, "nvme0n1p3", "259:3")
     block(
         sys_root,
@@ -114,11 +106,6 @@ def disk(
     return result.status, result.actual, result.evidence, result.severity
 
 
-# --------------------------------------------------------------------------------------
-# Form factor
-# --------------------------------------------------------------------------------------
-
-
 def form_of(tmp_path: Path, sys_files: dict[str, str], proc_files: dict[str, str] | None = None):
     sys_root = write_tree(tmp_path / "sys", sys_files)
     proc = write_tree(tmp_path / "proc", proc_files or {})
@@ -137,7 +124,7 @@ def test_chassis_type_decides_the_form_factor(tmp_path: Path, chassis: str, kind
 
 def test_battery_marks_a_laptop_whose_firmware_names_no_chassis(tmp_path: Path) -> None:
     files = {
-        "class/power_supply/hidpp_battery_0/type": "Battery\n",  # a wireless mouse
+        "class/power_supply/hidpp_battery_0/type": "Battery\n",
         "class/power_supply/hidpp_battery_0/scope": "Device\n",
     }
     assert form_of(tmp_path, files).kind == UNKNOWN
@@ -146,7 +133,7 @@ def test_battery_marks_a_laptop_whose_firmware_names_no_chassis(tmp_path: Path) 
 
 
 def test_virtual_machines_wsl_and_containers_are_recognised(tmp_path: Path) -> None:
-    chassis = {"class/dmi/id/chassis_type": "3\n"}  # Hyper-V and others report Desktop
+    chassis = {"class/dmi/id/chassis_type": "3\n"}
     hv = form_of(tmp_path / "a", chassis, {"cpuinfo": "flags\t\t: fpu vme hypervisor lahf_lm\n"})
     assert hv.kind == VM
     qemu = form_of(tmp_path / "b", {**chassis, "class/dmi/id/sys_vendor": "QEMU\n"})
@@ -168,11 +155,6 @@ def test_image_based_os_with_composefs_root_is_not_a_container(tmp_path: Path) -
     )
     form = form_of(tmp_path, {"class/dmi/id/chassis_type": "9\n"}, {"self/mountinfo": ostree})
     assert form.kind == LAPTOP
-
-
-# --------------------------------------------------------------------------------------
-# disk.encryption
-# --------------------------------------------------------------------------------------
 
 
 def test_lvm_on_luks_root_with_zram_swap_passes(tmp_path: Path) -> None:
@@ -204,7 +186,7 @@ def test_separate_home_and_swap_partitions_must_be_encrypted_too(tmp_path: Path)
     mounts = mountinfo(
         ("253:1", "/", "ext4", "/dev/mapper/ubuntu--vg-ubuntu--lv"),
         ("8:1", "/home", "ext4", "/dev/sda1"),
-        ("0:61", "/home/alice/nas", "nfs4", "192.0.2.5:/export"),  # not a local disk
+        ("0:61", "/home/alice/nas", "nfs4", "192.0.2.5:/export"),
     )
     status, actual, _, _ = disk(tmp_path, mounts, "/dev/sda2 partition 2097148 0 -2\n")
     assert (status, actual) == (FAIL, "not encrypted: /home, swap /dev/sda2")
@@ -231,7 +213,6 @@ def test_swap_file_follows_its_filesystem_and_plain_crypt_swap_counts(tmp_path: 
 
 
 def test_btrfs_root_is_found_by_its_mapper_name(tmp_path: Path) -> None:
-    # btrfs reports an anonymous device number; Fedora's default is btrfs on LUKS2.
     block(tmp_path / "sys", "nvme0n1p3", "259:3")
     block(
         tmp_path / "sys",
@@ -270,7 +251,6 @@ ZPOOL_LIST = ("zpool", "list", "-v", "-H", "-P", "-L", "rpool")
 
 
 def zpool_listing(*devices: str) -> str:
-    """``zpool list -v -H -P -L`` output: the pool, then one indented line per device."""
     rows = "".join(f"\t{d}\t952G\t412G\t540G\t-\t-\t8%\t43.2%\t-\tONLINE\n" for d in devices)
     return "rpool\t952G\t412G\t540G\t-\t-\t8%\t43%\t1.00x\tONLINE\t-\n" + rows
 
@@ -288,12 +268,11 @@ def test_zfs_native_encryption(tmp_path: Path) -> None:
     )
     status, *_ = disk(tmp_path, mounts, runner=FakeRunner({}))
     assert status == SKIP
-    no_pool = FakeRunner({ZFS_GET: ok("off\n")})  # zpool missing: cannot be decided
+    no_pool = FakeRunner({ZFS_GET: ok("off\n")})
     assert disk(tmp_path, mounts, runner=no_pool)[0] == SKIP
 
 
 def test_zfs_pool_on_luks_counts_as_encrypted(tmp_path: Path) -> None:
-    # Native encryption off, but every device of the pool is a LUKS2 volume.
     sys_root = tmp_path / "sys"
     for n, (part, dm) in enumerate((("nvme0n1p3", "dm-0"), ("nvme1n1p3", "dm-1"))):
         block(sys_root, part, f"259:{3 + n}")
@@ -306,7 +285,7 @@ def test_zfs_pool_on_luks_counts_as_encrypted(tmp_path: Path) -> None:
     status, actual, evidence, _ = disk(tmp_path, mounts, runner=runner)
     assert (status, actual) == (PASS, "on: / (LUKS2)")
     assert "→ dm-0 [LUKS2] + dm-1 [LUKS2]" in evidence
-    block(sys_root, "sdb1", "8:17")  # a third, plain device added to the pool
+    block(sys_root, "sdb1", "8:17")
     listing = zpool_listing("/dev/dm-0", "/dev/dm-1", "/dev/sdb1")
     runner = FakeRunner({ZFS_GET: ok("off\n"), ZPOOL_LIST: ok(listing)})
     assert disk(tmp_path, mounts, runner=runner)[0] == FAIL
@@ -322,8 +301,6 @@ def overlay_root(lowerdir: str) -> str:
 def test_overlayroot_laptop_is_not_a_container_and_follows_its_lower_disk(
     tmp_path: Path,
 ) -> None:
-    # overlayroot (and Raspberry Pi OS's overlay file system): / is an overlay over the
-    # real root, mounted read-only at /media/root-ro.
     lvm_on_luks(tmp_path / "sys")
     lower = mountinfo(("253:1", "/media/root-ro", "ext4", "/dev/mapper/ubuntu--vg-ubuntu--lv"))
     mounts = lower + overlay_root("/media/root-ro")
@@ -362,11 +339,6 @@ def test_root_on_a_network_filesystem_is_skipped(tmp_path: Path) -> None:
     assert status == SKIP
 
 
-# --------------------------------------------------------------------------------------
-# boot.secureboot
-# --------------------------------------------------------------------------------------
-
-
 def efivar(sys_root: Path, name: str, value: int) -> None:
     path = sys_root / "firmware/efi/efivars" / f"{name}-{EFI_GLOBAL}"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -388,14 +360,7 @@ def test_secure_boot_states(tmp_path: Path) -> None:
     assert setup.status == FAIL and "setup mode" in (setup.actual or "")
 
 
-# --------------------------------------------------------------------------------------
-# desktop.screenlock
-# --------------------------------------------------------------------------------------
-
-
 class GSettings:
-    """``gsettings get`` with schema defaults, as the real command prints them."""
-
     DEFAULTS: ClassVar[dict[str, dict[str, str]]] = {
         "org.gnome.desktop.screensaver": {
             "lock-enabled": "true",
@@ -421,7 +386,6 @@ class GSettings:
     }
 
     def __init__(self, changes: dict[str, str] | None = None) -> None:
-        """``changes``: ``{"SCHEMA KEY": "printed value"}``."""
         self.values = {schema: dict(keys) for schema, keys in self.DEFAULTS.items()}
         for name, value in (changes or {}).items():
             schema, key = name.split()
@@ -431,7 +395,7 @@ class GSettings:
     def __call__(self, args: Sequence[str]) -> CommandResult | None:
         argv = tuple(args)
         if "gsettings" not in argv:
-            return None  # ss, systemctl... are not installed here
+            return None
         self.calls.append(argv)
         i = argv.index("gsettings")
         schema, key = argv[i + 2], argv[i + 3]
@@ -470,7 +434,7 @@ def test_mate_counts_minutes_and_cinnamon_follows_the_policy_limit() -> None:
     assert gsettings_lock(MATE, ALICE, GSettings()).text == "locks after 5 min idle"
     late = gsettings_lock(MATE, ALICE, GSettings({"org.mate.screensaver lock-delay": "1"}))
     assert (late.ok, late.text) == (False, "locks after 5 min idle + 1 min")
-    assert gsettings_lock(CINNAMON, ALICE, GSettings()).ok is True  # 900 s = the CIS limit
+    assert gsettings_lock(CINNAMON, ALICE, GSettings()).ok is True
     strict = Limits(screen_idle_max_seconds=600)
     assert gsettings_lock(CINNAMON, ALICE, GSettings(), strict).ok is False
 
@@ -483,7 +447,7 @@ def test_kde_defaults_user_overrides_and_kiosk_locks(tmp_path: Path) -> None:
     assert (off.ok, off.text) == (False, "lock off (Autolock=false)")
     assert "/home/alice/.config/kscreenlockerrc:2" in off.evidence
     write_tree(tmp_path, {"etc/xdg/kscreenlockerrc": "[Daemon]\nAutolock[$i]=true\nTimeout=10\n"})
-    assert kde_lock(tmp_path, ALICE).text == "locks after 10 min idle + 5 s"  # kiosk wins
+    assert kde_lock(tmp_path, ALICE).text == "locks after 10 min idle + 5 s"
     write_tree(tmp_path, {user_rc: "[Daemon]\nTimeout=30\nLockGrace=60\n"})
     assert kde_lock(tmp_path, ALICE).ok is False
     write_tree(tmp_path, {user_rc: "[Daemon]\nRequirePassword=false\n"})
@@ -511,18 +475,14 @@ def test_whose_settings_are_read(tmp_path: Path) -> None:
     root = desktop_root(tmp_path)
     assert desktop_users(root, Identity(1000, "alice", None)) == [ALICE]
     assert [u.name for u in desktop_users(root, Identity(0, "root", "bob"))] == ["bob"]
-    every = desktop_users(root, Identity(0, "root", None))  # the daily job
+    every = desktop_users(root, Identity(0, "root", None))
     assert [(u.name, u.is_self) for u in every] == [("alice", False), ("bob", False)]
-    # Not in this root's /etc/passwd, and the system's user database is not consulted
-    # for a root other than "/": nobody to read, rather than a guessed home directory.
     assert desktop_users(root, Identity(0, "root", "jdoe")) == []
 
 
 def test_directory_users_come_from_the_system_user_database(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # An SSSD/LDAP user runs `sudo deb-sec-audit scan`: not in /etc/passwd, but known to
-    # NSS (pwd.getpwnam), which gives the real home directory.
     class Entry:
         pw_name, pw_uid, pw_dir = "jdoe", 1234567, "/home/EXAMPLE/jdoe"
 
@@ -552,14 +512,14 @@ def test_a_user_whose_settings_cannot_be_read_is_reported(tmp_path: Path) -> Non
     gsettings = GSettings()
 
     def runner(args: Sequence[str]) -> CommandResult | None:
-        if "bob" in args:  # e.g. bob's home is an encrypted volume that is not mounted
+        if "bob" in args:
             return CommandResult(1, "", "dconf: unable to open the user database\n")
         return gsettings(args)
 
     result = check_screen_lock(root, runner, Identity(0, "root", None))
-    assert result.status == PASS  # what could be read passes...
+    assert result.status == PASS
     assert result.actual == "GNOME (alice): locks after 5 min idle; could not read GNOME (bob)"
-    assert "not read: GNOME (bob)" in result.evidence  # ...and the gap is visible
+    assert "not read: GNOME (bob)" in result.evidence
 
 
 def test_root_reads_each_users_settings_as_that_user(tmp_path: Path) -> None:
@@ -597,13 +557,9 @@ def test_screen_lock_skips_without_a_readable_desktop(tmp_path: Path) -> None:
     xfce = desktop_root(tmp_path / "b", "/usr/bin/xfce4-session")
     assert check_screen_lock(xfce, GSettings(), alice).evidence.startswith("Xfce:")
     gnome = desktop_root(tmp_path / "c", "/usr/bin/gnome-shell")
-    missing = check_screen_lock(gnome, FakeRunner({}), alice)  # gsettings not installed
+    missing = check_screen_lock(gnome, FakeRunner({}), alice)
     assert missing.status == SKIP and "unreadable" in missing.evidence
 
-
-# --------------------------------------------------------------------------------------
-# login.autologin
-# --------------------------------------------------------------------------------------
 
 GDM_AUTOLOGIN = """\
 # GDM configuration storage
@@ -642,7 +598,6 @@ def test_lightdm_and_sddm_later_files_win(tmp_path: Path) -> None:
     write_tree(root, {"etc/lightdm/lightdm.conf": "[SeatDefaults]\n"})
     assert check_autologin(root).actual == "on: LightDM [Seat:*] as alice"
 
-    # [SeatDefaults] is the old name of [Seat:*], so a later [Seat:*] overrides it...
     write_tree(
         root,
         {
@@ -651,7 +606,6 @@ def test_lightdm_and_sddm_later_files_win(tmp_path: Path) -> None:
         },
     )
     assert check_autologin(root).status == PASS
-    # ...and the first seat's own section overrides [Seat:*] for that seat.
     write_tree(
         root,
         {"etc/lightdm/lightdm.conf": "[Seat:*]\nautologin-user=a\n[Seat:seat0]\nautologin-user=\n"},
@@ -699,11 +653,10 @@ def test_every_spelling_of_console_autologin_is_found(
 def test_noclear_alone_is_not_autologin(tmp_path: Path) -> None:
     override = "[Service]\nExecStart=\nExecStart=-/sbin/agetty -o '-p -- \\\\u' --noclear - $TERM\n"
     write_tree(tmp_path, {"etc/systemd/system/getty@tty1.service.d/noclear.conf": override})
-    assert check_autologin(tmp_path).status == SKIP  # nothing found, no login manager
+    assert check_autologin(tmp_path).status == SKIP
 
 
 def test_gdm_reads_only_the_file_its_package_ships(tmp_path: Path) -> None:
-    # Debian's gdm3 reads daemon.conf; a custom.conf left over from elsewhere is ignored.
     root = write_tree(
         tmp_path,
         {
@@ -714,13 +667,8 @@ def test_gdm_reads_only_the_file_its_package_ships(tmp_path: Path) -> None:
         },
     )
     assert check_autologin(root).status == PASS
-    write_tree(root, {"var/lib/dpkg/info/gdm3.conffiles": "/etc/gdm3/custom.conf\n"})  # Ubuntu
+    write_tree(root, {"var/lib/dpkg/info/gdm3.conffiles": "/etc/gdm3/custom.conf\n"})
     assert check_autologin(root).actual == "on: GDM automatic login as alice"
-
-
-# --------------------------------------------------------------------------------------
-# The whole audit, the fix script and the policy
-# --------------------------------------------------------------------------------------
 
 
 def test_laptop_audit_end_to_end(tmp_path: Path) -> None:
@@ -748,7 +696,7 @@ def test_laptop_audit_end_to_end(tmp_path: Path) -> None:
         assert status[control] == FAIL, control
     script = generate_script(report.checks)
     for control in ("disk.encryption", "boot.secureboot", "desktop.screenlock", "login.autologin"):
-        assert f"# [{control}]" in script  # manual review: nothing here is changed for you
+        assert f"# [{control}]" in script
 
 
 def test_policy_sets_the_idle_limit() -> None:

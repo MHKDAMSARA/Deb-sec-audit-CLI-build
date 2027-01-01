@@ -1,11 +1,3 @@
-"""OS, SSH, firewall, SUID, AppArmor, patching, mount, socket and systemd auditor.
-
-Every check is a pure, rule-based comparison between an observed value and a
-CIS-derived expectation. All filesystem roots and the command runner are
-injectable so the auditor can be unit-tested against fixtures, and every probe
-degrades to ``SKIP`` when a file or binary is unavailable.
-"""
-
 from __future__ import annotations
 
 import glob
@@ -28,7 +20,6 @@ if TYPE_CHECKING:
 PASS = "PASS"
 FAIL = "FAIL"
 SKIP = "SKIP"
-#: A failing control whose risk a policy file accepts until a date (see :mod:`policy`).
 WAIVED = "WAIVED"
 
 DEFAULT_PROC = Path("/proc")
@@ -38,30 +29,15 @@ DEFAULT_SSHD_CONFIG = Path("/etc/ssh/sshd_config")
 DEFAULT_APT_DIR = Path("/etc/apt")
 DEFAULT_UNATTENDED_BIN = Path("/usr/bin/unattended-upgrade")
 
-# --------------------------------------------------------------------------------------
-# Data model
-# --------------------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class Limits:
-    """Numeric thresholds a policy file may change; the defaults are CIS-style values."""
-
-    #: ``win.password.min-length``: minimum password length.
     password_min_length: int = 14
-    #: ``win.lockout.threshold``: most invalid attempts before lockout (1..N passes).
     lockout_threshold_max: int = 5
-    #: ``win.updates.recent``: newest installed update at most this many days old.
     patch_max_age_days: int = 45
-    #: ``win.antivirus.signatures``: Defender signatures at most this many days old.
     signature_max_age_days: int = 7
-    #: ``mac.screenlock`` and ``desktop.screenlock``: a password is required within this
-    #: many seconds of the screen saver starting.
     screen_lock_max_delay: int = 5
-    #: ``desktop.screenlock`` (Linux): the desktop locks after at most this many seconds
-    #: without input (CIS: 900).
     screen_idle_max_seconds: int = 900
-    #: ``ssh.MaxAuthTries``: at most this many authentication attempts.
     ssh_max_auth_tries: int = 4
 
     def to_dict(self) -> dict[str, int]:
@@ -73,13 +49,6 @@ DEFAULT_LIMITS = Limits()
 
 @dataclass(frozen=True)
 class CheckResult:
-    """Result of a single hardening control.
-
-    ``evidence`` explains where the observed value came from (``file:line``, a
-    command, or a compiled-in default). ``location``/``line`` carry the same
-    information as a machine-readable path for SARIF export (``line`` 0 = unknown).
-    """
-
     control_id: str
     category: str
     title: str
@@ -98,8 +67,6 @@ class CheckResult:
 
 @dataclass(frozen=True)
 class ListeningSocket:
-    """A listening TCP/UDP socket as reported by ``ss -tulnp``."""
-
     protocol: str
     address: str
     port: int
@@ -119,7 +86,6 @@ class ListeningSocket:
 
     @property
     def is_exposed(self) -> bool:
-        """True when reachable from a non-loopback interface."""
         return not self.is_loopback
 
     @property
@@ -139,8 +105,6 @@ class ListeningSocket:
 
 @dataclass(frozen=True)
 class ServiceSandbox:
-    """systemd sandboxing properties of a network-facing unit."""
-
     unit: str
     load_state: str
     active_state: str
@@ -157,12 +121,10 @@ class ServiceSandbox:
 
     @property
     def sandboxed(self) -> bool:
-        """Strict sandbox: ``NoNewPrivileges=yes`` plus ``ProtectSystem=strict|full``."""
         return self.no_new_privileges == "yes" and self.protect_system in {"strict", "full"}
 
     @property
     def sandbox_level(self) -> str:
-        """``strict``, ``partial`` (some hardening, not strict) or ``none``."""
         if self.sandboxed:
             return "strict"
         hardened = (
@@ -182,8 +144,6 @@ class ServiceSandbox:
 
 @dataclass
 class HardeningReport:
-    """Aggregated hardening results."""
-
     checks: list[CheckResult] = field(default_factory=list)
     sockets: list[ListeningSocket] = field(default_factory=list)
     services: list[ServiceSandbox] = field(default_factory=list)
@@ -193,10 +153,7 @@ class HardeningReport:
     sockets_available: bool = False
     os_name: str = ""
     os_version: str = ""
-    #: Linux: laptop, desktop, server, virtual machine, container, WSL or unknown.
     form_factor: str = ""
-    #: Raw OS facts for the Windows/macOS CVE scan (build, edition, installed KBs...);
-    #: internal, not part of the JSON report.
     os_facts: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -220,7 +177,6 @@ class HardeningReport:
         return compute_score(self.checks)
 
     def category_pass_ratio(self, category: str) -> float | None:
-        """Fraction of evaluated controls in ``category`` that pass; ``None`` if none ran."""
         evaluated = [c for c in self.checks if c.category == category and c.status in (PASS, FAIL)]
         if not evaluated:
             return None
@@ -248,10 +204,6 @@ class HardeningReport:
 
 
 def compute_score(checks: Iterable[CheckResult]) -> float | None:
-    """Percentage of evaluated controls that pass, rounded to 0.1.
-
-    Skipped controls and waived ones (accepted risks) are left out.
-    """
     evaluated = [c for c in checks if c.status in (PASS, FAIL)]
     if not evaluated:
         return None
@@ -261,12 +213,6 @@ def compute_score(checks: Iterable[CheckResult]) -> float | None:
 
 @dataclass(frozen=True)
 class ControlSpec:
-    """Static metadata of a control; :meth:`result` pairs it with an observation.
-
-    Used by the Windows and macOS auditors, whose controls are evaluated from
-    collected facts rather than from Linux files.
-    """
-
     control_id: str
     category: str
     title: str
@@ -312,11 +258,6 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
-# --------------------------------------------------------------------------------------
-# Kernel / sysctl
-# --------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class SysctlControl:
     key: str
@@ -354,14 +295,11 @@ SYSCTL_CONTROLS: tuple[SysctlControl, ...] = (
 
 IP_FORWARD = "net.ipv4.ip_forward"
 ACCEPT_REDIRECTS = "net.ipv4.conf.all.accept_redirects"
-#: Interfaces take their accept_redirects from here: a new one, and an existing one whose
-#: own value was never set, which follows it when it changes.
 REDIRECTS_DEFAULT = "net.ipv4.conf.default.accept_redirects"
 _SYSCTL_DROPIN = "/etc/sysctl.d/99-deb-sec-audit.conf"
 
 
 def _sysctl_hint(ctl: SysctlControl) -> str:
-    """The manual fix for ``ctl``; turning forwarding off turns ICMP redirects back on."""
     if ctl.key == IP_FORWARD:
         return (
             f"sysctl -w {IP_FORWARD}=0, then sysctl -w {ACCEPT_REDIRECTS}=0 and sysctl -w "
@@ -377,12 +315,6 @@ def _sysctl_hint(ctl: SysctlControl) -> str:
 
 
 def _redirects_by_default(proc_root: Path) -> str | None:
-    """``default.accept_redirects`` if it lets interfaces accept ICMP redirects, else None.
-
-    With forwarding off, an interface accepts redirects when "all" OR its own value is 1,
-    and its own value comes from "default". With forwarding on, both must be 1, so
-    ``all.accept_redirects = 0`` is enough.
-    """
     default = read_sysctl(REDIRECTS_DEFAULT, proc_root)
     if default in (None, "0") or read_sysctl(IP_FORWARD, proc_root) == "1":
         return None
@@ -394,7 +326,6 @@ def sysctl_path(key: str, proc_root: Path) -> Path:
 
 
 def read_sysctl(key: str, proc_root: Path) -> str | None:
-    """Read ``key`` from ``<proc_root>/sys``; returns ``None`` if unreadable."""
     text = _read_text(sysctl_path(key, proc_root))
     return None if text is None else " ".join(text.split())
 
@@ -428,11 +359,6 @@ def check_sysctl(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# SSH daemon
-# --------------------------------------------------------------------------------------
-
-#: OpenSSH compiled-in defaults used when a keyword is absent.
 SSHD_DEFAULTS: dict[str, str] = {
     "permitrootlogin": "prohibit-password",
     "passwordauthentication": "yes",
@@ -442,7 +368,6 @@ SSHD_DEFAULTS: dict[str, str] = {
     "clientaliveinterval": "0",
 }
 
-#: Canonical spelling used in reports and remediation.
 SSHD_CANONICAL: dict[str, str] = {
     "permitrootlogin": "PermitRootLogin",
     "passwordauthentication": "PasswordAuthentication",
@@ -461,15 +386,12 @@ SSHD_SEVERITY: dict[str, str] = {
     "clientaliveinterval": "LOW",
 }
 
-#: ``sshd -T`` prints legacy spellings for some values.
 _SSHD_VALUE_ALIASES: dict[str, str] = {"without-password": "prohibit-password"}
 _MAX_INCLUDE_DEPTH = 16
 
 
 @dataclass(frozen=True)
 class SshdDirective:
-    """The winning (first) occurrence of a global sshd keyword."""
-
     keyword: str
     value: str
     path: str
@@ -481,24 +403,12 @@ class SshdDirective:
 
 
 def parse_sshd_directives(path: Path) -> dict[str, SshdDirective]:
-    """Parse effective *global* sshd settings with OpenSSH semantics, keeping provenance.
-
-    * Keywords are case-insensitive and the **first** occurrence wins.
-    * ``Include`` is expanded in place (globs sorted lexically); relative patterns
-      resolve against the main config's directory (``/etc/ssh`` on a real host).
-    * ``Match`` makes the rest of *that file* conditional. As in OpenSSH, global
-      context is restored after an ``Include``d file ends.
-    * A word starting with ``#`` ends the line.
-
-    Returns ``{lowercase keyword: SshdDirective}``. A missing file yields ``{}``.
-    """
     found: dict[str, SshdDirective] = {}
     _parse_sshd_file(path, path.parent, found, set(), 0)
     return found
 
 
 def parse_sshd_config(path: Path) -> dict[str, str]:
-    """Like :func:`parse_sshd_directives` but returns only ``{keyword: value}``."""
     return {k: d.value for k, d in parse_sshd_directives(path).items()}
 
 
@@ -542,7 +452,7 @@ def _parse_sshd_file(
             continue
         keyword, value = _split_sshd_line(line)
         if keyword == "match":
-            return  # remainder of this file is conditional
+            return
         if keyword == "include":
             for pattern in value.split():
                 pattern_path = Path(pattern)
@@ -556,11 +466,6 @@ def _parse_sshd_file(
 
 
 def sshd_effective_config(runner: CommandRunner, config_path: Path) -> dict[str, str] | None:
-    """Return ``sshd -T`` output as ``{keyword: value}``.
-
-    ``None`` when ``sshd`` is missing or not permitted (it needs root to read the
-    host keys), in which case callers fall back to static parsing.
-    """
     for executable in ("sshd", "/usr/sbin/sshd"):
         result = runner([executable, "-T", "-f", str(config_path)])
         if result is None:
@@ -587,11 +492,6 @@ def check_sshd(
     runner: CommandRunner | None = None,
     limits: Limits = DEFAULT_LIMITS,
 ) -> list[CheckResult]:
-    """Evaluate SSH daemon controls; skipped entirely if the config is absent.
-
-    When ``runner`` is given, ``sshd -T`` (effective configuration) is preferred
-    and the static first-match-wins parse supplies file:line provenance.
-    """
     if not config_path.is_file():
         return [
             CheckResult(
@@ -683,14 +583,7 @@ def _ssh_value_ok(key: str, value: str, limits: Limits = DEFAULT_LIMITS) -> bool
     return value == "no"
 
 
-# --------------------------------------------------------------------------------------
-# Firewall
-# --------------------------------------------------------------------------------------
-
-
 def check_firewall(runner: CommandRunner = run_command) -> CheckResult:
-    """A host firewall is active: ``ufw`` active, ``firewalld`` running, or an nftables
-    ruleset with an input/prerouting hook."""
     evidence: list[str] = []
 
     ufw = runner(["ufw", "status"])
@@ -747,14 +640,8 @@ def _fw_result(status: str, actual: str | None, location: str) -> CheckResult:
     )
 
 
-# --------------------------------------------------------------------------------------
-# SUID / SGID surface
-# --------------------------------------------------------------------------------------
-
 SUID_SCAN_DIRS: tuple[str, ...] = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
 
-#: Binaries that legitimately carry SUID/SGID bits on stock Debian/Ubuntu, RHEL-family,
-#: SUSE and Alpine installations.
 SUID_ALLOWLIST: frozenset[str] = frozenset(
     {
         "bbsuid",
@@ -825,7 +712,6 @@ SUID_ALLOWLIST: frozenset[str] = frozenset(
 
 
 def find_suid_binaries(dirs: Sequence[str | Path] = SUID_SCAN_DIRS) -> list[str]:
-    """Return sorted, de-duplicated real paths of SUID/SGID regular files in ``dirs``."""
     found: set[str] = set()
     for directory in dirs:
         try:
@@ -882,10 +768,6 @@ def check_suid(
     )
 
 
-# --------------------------------------------------------------------------------------
-# AppArmor (mandatory access control)
-# --------------------------------------------------------------------------------------
-
 APPARMOR_ENABLED_PATH = Path("module/apparmor/parameters/enabled")
 APPARMOR_PROFILES_PATH = Path("kernel/security/apparmor/profiles")
 _AA_PROFILE_RE = re.compile(r"^(?P<name>.+) \((?P<mode>[A-Za-z-]+)\)$")
@@ -893,7 +775,6 @@ _AA_STATUS_RE = re.compile(r"^\s*(\d+) profiles are in ([a-z-]+) mode", re.MULTI
 
 
 def parse_apparmor_profiles(text: str) -> dict[str, int]:
-    """Count loaded profiles per mode from ``/sys/kernel/security/apparmor/profiles``."""
     counts: dict[str, int] = {}
     for line in text.splitlines():
         match = _AA_PROFILE_RE.match(line.strip())
@@ -904,7 +785,6 @@ def parse_apparmor_profiles(text: str) -> dict[str, int]:
 
 
 def parse_aa_status(text: str) -> dict[str, int] | None:
-    """Count profiles per mode from ``aa-status --json`` or plain ``aa-status`` output."""
     text = text.strip()
     if text.startswith("{"):
         try:
@@ -945,10 +825,6 @@ def _apparmor_profiles(
 def check_apparmor(
     sys_root: Path = DEFAULT_SYS, runner: CommandRunner | None = run_command
 ) -> list[CheckResult]:
-    """AppArmor must be enabled and its loaded profiles must enforce (none in complain).
-
-    ``aa-status`` is only consulted for the live ``/sys`` tree, never for fixtures.
-    """
     enabled_path = sys_root / APPARMOR_ENABLED_PATH
     profiles_path = sys_root / APPARMOR_PROFILES_PATH
     enabled_remediation = (
@@ -1039,16 +915,11 @@ def check_apparmor(
     return results
 
 
-# --------------------------------------------------------------------------------------
-# SELinux and MAC selection
-# --------------------------------------------------------------------------------------
-
 LSM_PATH = Path("kernel/security/lsm")
 SELINUXFS_PATH = Path("fs/selinux")
 
 
 def active_lsms(sys_root: Path = DEFAULT_SYS) -> list[str] | None:
-    """Active Linux security modules (``/sys/kernel/security/lsm``); ``None`` if unreadable."""
     text = _read_text(sys_root / LSM_PATH)
     return None if text is None else [t for t in text.strip().split(",") if t]
 
@@ -1066,7 +937,6 @@ def _selinux_config(path: Path) -> tuple[str, int] | None:
 
 
 def check_selinux(sys_root: Path = DEFAULT_SYS, etc_root: Path = DEFAULT_ETC) -> list[CheckResult]:
-    """SELinux is enabled, enforcing now, and configured to enforce after reboot."""
     selinuxfs = sys_root / SELINUXFS_PATH
     config_path = etc_root / "selinux" / "config"
     enable_fix = "Install selinux-policy-targeted and set SELINUX=enforcing in /etc/selinux/config"
@@ -1175,14 +1045,6 @@ def check_mac(
     runner: CommandRunner | None = run_command,
     family: str = FAMILY_DEBIAN,
 ) -> list[CheckResult]:
-    """Audit the mandatory access control LSM in use.
-
-    The active LSM list decides (SELinux wins over AppArmor). If neither is active
-    or the list is unreadable, the family default is audited (AppArmor on Debian,
-    Ubuntu and SUSE; SELinux on RHEL-family, Azure Linux and openEuler), so a host
-    whose MAC is switched off fails the check for the module it should run. Families
-    without a default MAC get a single ``mac.lsm`` control.
-    """
     lsms = active_lsms(sys_root)
     if lsms is not None:
         if "selinux" in lsms:
@@ -1211,10 +1073,6 @@ def check_mac(
     ]
 
 
-# --------------------------------------------------------------------------------------
-# Unattended security upgrades (APT)
-# --------------------------------------------------------------------------------------
-
 APT_UPDATE_KEY = "APT::Periodic::Update-Package-Lists"
 APT_UNATTENDED_KEY = "APT::Periodic::Unattended-Upgrade"
 _APT_PART_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -1233,11 +1091,6 @@ class AptSetting:
 
 
 def _apt_tokens(text: str) -> list[tuple[str, int]]:
-    """Tokenise apt.conf syntax: quoted strings, ``{ } ;`` and bare words.
-
-    Strips ``//`` and ``/* */`` comments and ``#`` lines (comments and the
-    ``#include``/``#clear`` directives, which are not evaluated).
-    """
     tokens: list[tuple[str, int]] = []
     in_block = False
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -1278,7 +1131,6 @@ def _apt_tokens(text: str) -> list[tuple[str, int]]:
 
 
 def parse_apt_conf(text: str, path: str = "") -> list[AptSetting]:
-    """Parse apt.conf syntax (flat ``A::B "v";`` and nested ``A { B "v"; };`` scopes)."""
     tokens = _apt_tokens(text)
     settings: list[AptSetting] = []
     scope: list[str] = []
@@ -1291,7 +1143,7 @@ def parse_apt_conf(text: str, path: str = "") -> list[AptSetting]:
             i += 1
             continue
         if token in ("{", ";") or token.startswith('"'):
-            i += 1  # stray punctuation or an anonymous list element
+            i += 1
             continue
         following = tokens[i + 1][0] if i + 1 < len(tokens) else ";"
         if following == "{":
@@ -1308,11 +1160,6 @@ def parse_apt_conf(text: str, path: str = "") -> list[AptSetting]:
 
 
 def apt_conf_files(apt_dir: Path) -> list[Path]:
-    """Files APT reads, in order: ``apt.conf.d`` parts (sorted) then ``apt.conf``.
-
-    Parts are used only if their name is ``[A-Za-z0-9_.-]+`` with no extension
-    or a ``.conf`` extension, matching APT's own filter.
-    """
     files: list[Path] = []
     parts_dir = apt_dir / "apt.conf.d"
     if parts_dir.is_dir():
@@ -1330,10 +1177,6 @@ def apt_conf_files(apt_dir: Path) -> list[Path]:
 
 
 def effective_apt_settings(apt_dir: Path) -> dict[str, AptSetting]:
-    """Evaluate APT configuration files with **last-value-wins** semantics.
-
-    Keys are case-insensitive and returned lowercased.
-    """
     effective: dict[str, AptSetting] = {}
     for path in apt_conf_files(apt_dir):
         text = _read_text(path)
@@ -1345,7 +1188,6 @@ def effective_apt_settings(apt_dir: Path) -> dict[str, AptSetting]:
 
 
 def apt_config_dump(runner: CommandRunner) -> dict[str, str] | None:
-    """Effective APT configuration from ``apt-config dump`` (lowercased keys)."""
     result = runner(["apt-config", "dump"])
     if result is None or not result.ok:
         return None
@@ -1362,12 +1204,6 @@ def check_unattended_upgrades(
     runner: CommandRunner | None = run_command,
     unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
 ) -> list[CheckResult]:
-    """Automatic security updates: both APT::Periodic keys must be ``"1"`` (daily).
-
-    Uses ``apt-config dump`` for the live ``/etc/apt`` (authoritative effective
-    value) and the last-wins file parser otherwise; the parser always supplies
-    the file:line that set the value.
-    """
     specs = (
         (
             APT_UPDATE_KEY,
@@ -1446,10 +1282,6 @@ def check_unattended_upgrades(
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Automatic security updates: dnf, zypper and per-family dispatch
-# --------------------------------------------------------------------------------------
-
 DNF_TIMERS: tuple[str, ...] = (
     "dnf-automatic-install.timer",
     "dnf-automatic.timer",
@@ -1459,7 +1291,6 @@ _TRUTHY = frozenset({"yes", "true", "1", "on"})
 
 
 def _ini_value(path: Path, section: str, key: str) -> tuple[str, int] | None:
-    """Last ``key = value`` inside ``[section]`` of an INI file, with its line number."""
     text = _read_text(path)
     if text is None:
         return None
@@ -1488,15 +1319,13 @@ def _timer_enabled(runner: CommandRunner, timer: str) -> bool | None:
 def check_dnf_automatic(
     etc_root: Path = DEFAULT_ETC, runner: CommandRunner = run_command
 ) -> CheckResult:
-    """dnf-automatic installs updates: ``dnf-automatic-install.timer`` enabled, or a
-    dnf(5)-automatic timer enabled with ``[commands] apply_updates = yes``."""
     configs = [
         etc_root / "dnf" / "automatic.conf",
         etc_root / "dnf" / "dnf5-plugins" / "automatic.conf",
     ]
     apply_value: str | None = None
     location, line = _posix(configs[0]), 0
-    for config in configs:  # the dnf5 drop-in overrides the dnf4 file
+    for config in configs:
         found = _ini_value(config, "commands", "apply_updates")
         if found is not None:
             apply_value, location, line = found[0], _posix(config), found[1]
@@ -1561,7 +1390,6 @@ def _sysconfig_value(path: Path, key: str) -> tuple[str, int] | None:
 def check_zypper_automatic(
     etc_root: Path = DEFAULT_ETC, runner: CommandRunner = run_command
 ) -> CheckResult:
-    """SUSE: YaST automatic online update (AOU) cron job or ``transactional-update.timer``."""
     aou_path = etc_root / "sysconfig" / "automatic_online_update"
     aou = _sysconfig_value(aou_path, "AOU_ENABLE_CRONJOB")
     timer = _timer_enabled(runner, "transactional-update.timer")
@@ -1601,7 +1429,6 @@ def check_automatic_updates(
     runner: CommandRunner = run_command,
     unattended_bin: Path = DEFAULT_UNATTENDED_BIN,
 ) -> list[CheckResult]:
-    """Dispatch to the family's update mechanism (apt, dnf or zypper)."""
     mechanism = UPDATE_MECHANISM.get(family, "none")
     if mechanism == "apt":
         return check_unattended_upgrades(apt_dir, runner, unattended_bin)
@@ -1623,10 +1450,6 @@ def check_automatic_updates(
         )
     ]
 
-
-# --------------------------------------------------------------------------------------
-# Mount hardening
-# --------------------------------------------------------------------------------------
 
 MOUNT_TARGETS: tuple[str, ...] = ("/tmp", "/dev/shm")
 MOUNT_OPTIONS: tuple[str, ...] = ("nodev", "nosuid", "noexec")
@@ -1653,7 +1476,6 @@ def _unescape_mount(field_value: str) -> str:
 
 
 def parse_proc_mounts(text: str) -> dict[str, MountEntry]:
-    """Parse ``/proc/mounts``; the last entry for a mountpoint is the visible one."""
     mounts: dict[str, MountEntry] = {}
     for lineno, line in enumerate(text.splitlines(), start=1):
         parts = line.split()
@@ -1671,7 +1493,6 @@ def parse_proc_mounts(text: str) -> dict[str, MountEntry]:
 
 
 def check_mounts(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
-    """``/tmp`` and ``/dev/shm`` must be separate mounts with nodev, nosuid and noexec."""
     path = proc_root / "mounts"
     text = _read_text(path)
     results: list[CheckResult] = []
@@ -1710,15 +1531,10 @@ def check_mounts(proc_root: Path = DEFAULT_PROC) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Listening sockets
-# --------------------------------------------------------------------------------------
-
 _PROC_RE = re.compile(r'\("([^"]+)",pid=(\d+)')
 
 
 def parse_ss_output(text: str) -> list[ListeningSocket]:
-    """Parse ``ss -tulnp`` output into sorted, de-duplicated sockets."""
     sockets: set[ListeningSocket] = set()
     for line in text.splitlines():
         cols = line.split()
@@ -1746,7 +1562,7 @@ def _split_endpoint(token: str) -> tuple[str, int] | None:
     if not sep or not port_s.isdigit():
         return None
     host = host.strip("[]")
-    host = host.split("%", 1)[0]  # strip interface scope (127.0.0.53%lo, fe80::1%eth0)
+    host = host.split("%", 1)[0]
     if host in {"*", ""}:
         host = "0.0.0.0"
     return host, int(port_s)
@@ -1764,7 +1580,6 @@ _UDP_UNCONNECTED = "07"
 
 
 def _proc_net_endpoint(token: str) -> tuple[str, int] | None:
-    """Decode a ``/proc/net`` ``HEXADDR:HEXPORT`` pair (addresses are little-endian words)."""
     host_hex, _, port_hex = token.partition(":")
     try:
         raw = bytes.fromhex(host_hex)
@@ -1783,11 +1598,6 @@ def _proc_net_endpoint(token: str) -> tuple[str, int] | None:
 
 
 def parse_proc_net(text: str, protocol: str) -> list[tuple[str, int, int]]:
-    """Listening endpoints from ``/proc/net/{tcp,tcp6,udp,udp6}`` as ``(address, port, inode)``.
-
-    TCP sockets count when in LISTEN state; UDP sockets when unconnected
-    (state 07 with a zero remote address), matching ``ss -tuln``.
-    """
     rows: list[tuple[str, int, int]] = []
     for line in text.splitlines()[1:]:
         cols = line.split()
@@ -1805,7 +1615,6 @@ def parse_proc_net(text: str, protocol: str) -> list[tuple[str, int, int]]:
 
 
 def socket_owners(proc_root: Path = DEFAULT_PROC) -> dict[int, tuple[str, int]]:
-    """Map socket inodes to ``(command, pid)`` via ``/proc/<pid>/fd`` (best effort)."""
     owners: dict[int, tuple[str, int]] = {}
     try:
         entries = sorted(e for e in os.listdir(proc_root) if e.isdigit())
@@ -1832,7 +1641,6 @@ def socket_owners(proc_root: Path = DEFAULT_PROC) -> dict[int, tuple[str, int]]:
 
 
 def collect_proc_net_sockets(proc_root: Path = DEFAULT_PROC) -> list[ListeningSocket] | None:
-    """Listening sockets straight from ``/proc/net`` when ``ss`` is not installed."""
     rows: list[tuple[str, str, int, int]] = []
     readable = False
     for protocol, names in (("tcp", ("tcp", "tcp6")), ("udp", ("udp", "udp6"))):
@@ -1852,11 +1660,6 @@ def collect_proc_net_sockets(proc_root: Path = DEFAULT_PROC) -> list[ListeningSo
     return sorted(sockets, key=lambda s: (s.protocol, s.port, s.address, s.process or ""))
 
 
-# --------------------------------------------------------------------------------------
-# systemd sandboxing
-# --------------------------------------------------------------------------------------
-
-#: Debian-style and RHEL/SUSE-style unit names; aliases resolve to one unit via ``Id``.
 NETWORK_SERVICES: tuple[str, ...] = (
     "ssh.service",
     "sshd.service",
@@ -1894,7 +1697,7 @@ def parse_systemctl_show(unit: str, text: str) -> ServiceSandbox:
     pid_s = props.get("MainPID", "")
     main_pid = int(pid_s) if pid_s.isdigit() and int(pid_s) > 0 else None
     return ServiceSandbox(
-        unit=props.get("Id") or unit,  # canonical name: sshd.service -> ssh.service on Debian
+        unit=props.get("Id") or unit,
         load_state=props.get("LoadState", "unknown"),
         active_state=props.get("ActiveState", "unknown"),
         main_pid=main_pid,
@@ -1909,11 +1712,6 @@ def parse_systemctl_show(unit: str, text: str) -> ServiceSandbox:
 def collect_services(
     runner: CommandRunner = run_command, units: Sequence[str] = NETWORK_SERVICES
 ) -> list[ServiceSandbox] | None:
-    """Return active units' sandbox settings; ``None`` if systemd is unavailable.
-
-    Aliases (``sshd.service`` -> ``ssh.service``) are reported once, under the
-    unit's canonical ``Id``.
-    """
     services: dict[str, ServiceSandbox] = {}
     probe_ok = False
     for unit in units:
@@ -1965,11 +1763,6 @@ def check_services(services: Sequence[ServiceSandbox]) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Orchestration
-# --------------------------------------------------------------------------------------
-
-
 def run_hardening_audit(
     *,
     proc_root: Path = DEFAULT_PROC,
@@ -1986,14 +1779,7 @@ def run_hardening_audit(
     root: Path = Path("/"),
     identity: Identity | None = None,
 ) -> HardeningReport:
-    """Run every hardening check for a distribution ``family``.
-
-    Never raises on missing files or binaries. ``family`` selects the MAC module
-    expected by default and the automatic-update mechanism (see :mod:`platforms`).
-    ``limits`` carries the thresholds a policy file may change. ``root`` and
-    ``identity`` are for the laptop and desktop controls (see :mod:`endpoint`).
-    """
-    from deb_sec_audit.endpoint import run_endpoint_checks  # endpoint imports this module
+    from deb_sec_audit.endpoint import run_endpoint_checks
 
     report = HardeningReport()
     report.checks.extend(check_sysctl(proc_root))

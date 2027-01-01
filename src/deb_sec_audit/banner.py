@@ -1,9 +1,3 @@
-"""Start-up banner, shown only in interactive terminals.
-
-Never printed into ``--json`` output, SARIF files, pipes or redirected output, and
-disabled with ``--no-banner`` or ``DEB_SEC_AUDIT_NO_BANNER=1``.
-"""
-
 from __future__ import annotations
 
 import os
@@ -15,7 +9,6 @@ from deb_sec_audit import __author__, __email__, __version__
 
 BANNER_ENV = "DEB_SEC_AUDIT_NO_BANNER"
 
-#: "ANSI Shadow" block letters, six rows per glyph.
 _GLYPHS: dict[str, tuple[str, ...]] = {
     "D": ("██████╗ ", "██╔══██╗", "██║  ██║", "██║  ██║", "██████╔╝", "╚═════╝ "),
     "E": ("███████╗", "██╔════╝", "█████╗  ", "██╔══╝  ", "███████╗", "╚══════╝"),
@@ -24,7 +17,6 @@ _GLYPHS: dict[str, tuple[str, ...]] = {
     "C": (" ██████╗", "██╔════╝", "██║     ", "██║     ", "╚██████╗", " ╚═════╝"),
     " ": ("    ",) * 6,
 }
-#: Top-to-bottom colour gradient for the six logo rows.
 GRADIENT: tuple[str, ...] = (
     "bright_cyan",
     "cyan",
@@ -41,7 +33,6 @@ def logo_lines(word: str = "DEB SEC") -> list[str]:
 
 
 def banner_enabled(console: Console, *, disabled: bool = False) -> bool:
-    """True only for an interactive terminal with the banner not switched off."""
     if disabled or os.environ.get(BANNER_ENV, "").strip() not in {"", "0"}:
         return False
     return console.is_terminal
@@ -52,7 +43,6 @@ def _wide(width: int) -> bool:
 
 
 def render_banner(width: int) -> Text:
-    """The banner as rich ``Text``: block letters, or a compact header when narrow."""
     text = Text()
     if _wide(width):
         for line, colour in zip(logo_lines(), GRADIENT, strict=True):

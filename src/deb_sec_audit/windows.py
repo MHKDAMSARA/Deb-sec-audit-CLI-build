@@ -1,27 +1,3 @@
-"""Native Windows host audit (Windows 10/11, Windows Server 2016 and later).
-
-One read-only PowerShell script (Windows PowerShell 5.1, or PowerShell 7 when that is
-all there is) collects *facts*:
-
-* firewall profiles
-* Microsoft Defender and Security Center antivirus state
-* BitLocker, Secure Boot and memory integrity
-* Windows Update policy and patch age
-* SMBv1 and Remote Desktop
-* UAC and local accounts
-* password and lockout policy
-* LSA protection and WDigest
-* listening sockets
-
-It prints them as one line of ASCII-only JSON. Every control is then evaluated here in
-plain Python from that dictionary, so the rules are deterministic and unit-tested
-against fixtures.
-
-The script is passed as plain text with ``-Command`` (never ``-EncodedCommand``), so
-process-creation logs show exactly what ran. It changes nothing and needs no
-administrator rights; BitLocker details are richer when elevated.
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,18 +19,14 @@ from deb_sec_audit.hardening import (
     ListeningSocket,
 )
 
-#: Collection usually takes 5-10 s; the first PowerShell start on a cold machine is slower.
 COLLECT_TIMEOUT = 180.0
 POWERSHELL_EXECUTABLES: tuple[str, ...] = ("powershell", "pwsh")
-#: Default thresholds; a policy file changes them through :class:`Limits`.
 SIGNATURE_MAX_AGE_DAYS = DEFAULT_LIMITS.signature_max_age_days
 PATCH_MAX_AGE_DAYS = DEFAULT_LIMITS.patch_max_age_days
 MIN_PASSWORD_LENGTH = DEFAULT_LIMITS.password_min_length
 MAX_LOCKOUT_THRESHOLD = DEFAULT_LIMITS.lockout_threshold_max
-#: UDP endpoints in the dynamic range are client sockets that churn between scans.
 EPHEMERAL_PORT_START = 49152
 
-# Registry locations: where each observed value lives (used as SARIF locations).
 FIREWALL_KEY = r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy"
 FIREWALL_POLICY_KEY = r"HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall"
 DEFENDER_KEY = r"HKLM\SOFTWARE\Microsoft\Windows Defender"
@@ -77,13 +49,7 @@ LSA_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\Lsa"
 WDIGEST_KEY = r"HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest"
 SAM_ACCOUNT_KEY = r"HKLM\SAM\SAM\Domains\Account"
 
-# --------------------------------------------------------------------------------------
-# Fact collection
-# --------------------------------------------------------------------------------------
 
-#: Read-only collector. It must stay free of double quotes so it passes through the
-#: Windows command line unescaped. Comment lines and indentation are stripped before
-#: it is run.
 COLLECTOR_SCRIPT = r"""
 # deb-sec-audit Windows fact collector: read-only, prints one line of ASCII JSON.
 $ErrorActionPreference = 'Stop'
@@ -239,7 +205,6 @@ try { [regex]::Replace($json, '[^\x00-\x7F]', $escape) } catch { $json }
 
 
 def compact_script(script: str) -> str:
-    """Drop comment lines, blank lines and indentation (shorter command line)."""
     lines = (line.strip() for line in script.splitlines())
     return "\n".join(line for line in lines if line and not line.startswith("#"))
 
@@ -249,7 +214,6 @@ def _default_runner(args: Sequence[str]) -> CommandResult | None:
 
 
 def collect_facts(runner: CommandRunner | None = None) -> tuple[dict[str, Any] | None, str]:
-    """Run the collector; return ``(facts, source)`` or ``(None, reason)``."""
     runner = runner or _default_runner
     script = compact_script(COLLECTOR_SCRIPT)
     for executable in POWERSHELL_EXECUTABLES:
@@ -258,7 +222,6 @@ def collect_facts(runner: CommandRunner | None = None) -> tuple[dict[str, Any] |
         )
         if result is None:
             continue
-        # Warnings are written to stdout too; the facts are the last JSON line.
         for line in reversed(result.stdout.splitlines()):
             if line.startswith("{"):
                 try:
@@ -273,13 +236,7 @@ def collect_facts(runner: CommandRunner | None = None) -> tuple[dict[str, Any] |
     return None, "PowerShell not found"
 
 
-# --------------------------------------------------------------------------------------
-# Helpers
-# --------------------------------------------------------------------------------------
-
-
 def _dicts(value: Any) -> list[dict[str, Any]]:
-    """PowerShell unrolls one-element arrays; normalise ``None | dict | list`` to a list."""
     if value is None:
         return []
     items = value if isinstance(value, list) else [value]
@@ -304,14 +261,12 @@ def _int(value: Any) -> int | None:
 
 
 def _reg(name: str, value: int | None, default: str = "") -> str:
-    """Evidence text for a registry value that may be absent."""
     if value is not None:
         return f"{name}={value}"
     return f"{name} not set" + (f" (default {default})" if default else "")
 
 
 def _parse_day(value: Any) -> date | None:
-    """``yyyy-mm-dd`` or an ISO timestamp (``2026-12-08T09:00:00Z``) as a date."""
     if not isinstance(value, str) or not value.strip():
         return None
     text = value.strip()
@@ -328,7 +283,6 @@ def _parse_day(value: Any) -> date | None:
 
 
 def windows_os_facts(facts: dict[str, Any]) -> dict[str, Any]:
-    """The OS fact plus the installed KB list, for the Windows CVE scan."""
     os_info = dict(_fact(facts, "os") or {})
     if not os_info:
         return {}
@@ -340,7 +294,6 @@ def windows_os_facts(facts: dict[str, Any]) -> dict[str, Any]:
 
 
 def os_description(os_info: dict[str, Any] | None) -> tuple[str, str]:
-    """``("Windows 11 Pro 24H2 (build 26100.2605)", "10.0.26100.2605")`` from the os fact."""
     if not os_info:
         return "Windows", ""
     caption = re.sub(r"^Microsoft\s+", "", str(os_info.get("caption") or "Windows").strip())
@@ -354,10 +307,6 @@ def os_description(os_info: dict[str, Any] | None) -> tuple[str, str]:
     version_id = f"{version}.{ubr}" if version and ubr is not None else version
     return name, version_id
 
-
-# --------------------------------------------------------------------------------------
-# Firewall
-# --------------------------------------------------------------------------------------
 
 FIREWALL_PROFILES: tuple[str, ...] = ("Domain", "Private", "Public")
 _FIREWALL_LOCAL_KEY = {
@@ -432,10 +381,6 @@ def check_firewall(facts: dict[str, Any]) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Antivirus
-# --------------------------------------------------------------------------------------
-
 AV_REALTIME = ControlSpec(
     "win.antivirus.realtime",
     "antivirus",
@@ -467,7 +412,6 @@ _PASSIVE_MODES = frozenset({"passive mode", "sxs passive mode", "edr block mode"
 
 
 def av_product_enabled(state: int) -> bool:
-    """Security Center ``productState``: scanner nibble 1 = on (undocumented, stable)."""
     return (state >> 12) & 0xF == 1
 
 
@@ -505,7 +449,6 @@ def check_antivirus(facts: dict[str, Any], limits: Limits = DEFAULT_LIMITS) -> l
     elif third_party:
         results.append(AV_REALTIME.result(PASS, f"{third_party[0][0]}: on", center))
     elif defender is not None and mode.lower() in _PASSIVE_MODES:
-        # Another antivirus is registered (so Defender stepped back) but none is protecting.
         actual = f"Microsoft Defender in {mode} and no other antivirus reports protection on"
         results.append(
             AV_REALTIME.result(
@@ -564,10 +507,6 @@ def check_antivirus(facts: dict[str, Any], limits: Limits = DEFAULT_LIMITS) -> l
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Disk encryption, boot and platform protections
-# --------------------------------------------------------------------------------------
-
 BITLOCKER = ControlSpec(
     "win.bitlocker.system",
     "encryption",
@@ -597,7 +536,6 @@ MEMORY_INTEGRITY = ControlSpec(
     "Windows Security > Device security > Core isolation > Memory integrity",
 )
 
-#: Explorer's ``System.Volume.BitLockerProtection`` values (readable without elevation).
 SHELL_BITLOCKER: dict[int, tuple[str, bool]] = {
     0: ("not protected (no BitLocker or Device Encryption on this volume)", False),
     1: ("on", True),
@@ -668,10 +606,6 @@ def check_memory_integrity(facts: dict[str, Any]) -> CheckResult:
     detail = _VBS_STATUS.get(vbs, f"VBS status {vbs}") if vbs is not None else "VBS unknown"
     return MEMORY_INTEGRITY.result(FAIL, f"off ({detail})", evidence)
 
-
-# --------------------------------------------------------------------------------------
-# Windows Update
-# --------------------------------------------------------------------------------------
 
 UPDATES_AUTO = ControlSpec(
     "win.updates.auto",
@@ -765,10 +699,6 @@ def check_updates(
     return [auto, recent]
 
 
-# --------------------------------------------------------------------------------------
-# Network services: SMBv1 and Remote Desktop
-# --------------------------------------------------------------------------------------
-
 SMB1_SERVER = ControlSpec(
     "win.smb1.server",
     "network",
@@ -857,10 +787,6 @@ def check_rdp(facts: dict[str, Any]) -> CheckResult:
         )
     return RDP_NLA.skip("Remote Desktop settings not reported")
 
-
-# --------------------------------------------------------------------------------------
-# UAC, LSA and credential protection
-# --------------------------------------------------------------------------------------
 
 UAC_ENABLED = ControlSpec(
     "win.uac.enabled",
@@ -982,10 +908,6 @@ def check_security_settings(facts: dict[str, Any]) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Accounts and password policy
-# --------------------------------------------------------------------------------------
-
 GUEST_ACCOUNT = ControlSpec(
     "win.accounts.guest",
     "accounts",
@@ -1027,16 +949,10 @@ _NET_ACCOUNTS_LABELS = {
     "minimum password length": "min_length",
     "lockout threshold": "lockout_threshold",
 }
-#: Line order of ``net accounts`` is the same in every display language.
 _NET_ACCOUNTS_POSITIONS = {"min_length": 3, "lockout_threshold": 5}
 
 
 def parse_net_accounts(text: str) -> dict[str, int | None]:
-    """Minimum password length and lockout threshold from ``net accounts``.
-
-    English labels are matched first; localized output falls back to line position.
-    A non-numeric lockout threshold ("Never" in any language) means no lockout (0).
-    """
     rows: list[tuple[str, str]] = []
     for line in text.splitlines():
         label, sep, value = line.rpartition(":")
@@ -1127,13 +1043,7 @@ def check_accounts(facts: dict[str, Any], limits: Limits = DEFAULT_LIMITS) -> li
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Sockets and orchestration
-# --------------------------------------------------------------------------------------
-
-
 def parse_sockets(raw: Any) -> list[ListeningSocket]:
-    """Listening TCP sockets and bound UDP endpoints below the dynamic port range."""
     sockets: set[ListeningSocket] = set()
     for row in _dicts(raw):
         protocol = str(row.get("proto") or "").lower()
@@ -1152,14 +1062,12 @@ def parse_sockets(raw: Any) -> list[ListeningSocket]:
     return sorted(sockets, key=lambda s: (s.protocol, s.port, s.address, s.process or ""))
 
 
-#: Facts that fail routinely and have a fallback or an explanatory SKIP.
 _QUIET_ERRORS = frozenset({"bitlocker", "av_products"})
 
 
 def evaluate_windows(
     facts: dict[str, Any], *, today: date, limits: Limits = DEFAULT_LIMITS
 ) -> HardeningReport:
-    """Evaluate every Windows control from collected facts (pure and deterministic)."""
     report = HardeningReport()
     report.checks.extend(check_firewall(facts))
     report.checks.extend(check_antivirus(facts, limits))
@@ -1200,7 +1108,6 @@ def run_windows_audit(
     today: date | None = None,
     limits: Limits = DEFAULT_LIMITS,
 ) -> HardeningReport:
-    """Collect facts with PowerShell and evaluate them; never raises."""
     facts, source = collect_facts(runner)
     if facts is None:
         report = evaluate_windows({}, today=today or date.today(), limits=limits)

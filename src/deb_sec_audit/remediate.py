@@ -1,30 +1,3 @@
-"""Safe, dry-run-by-default remediation script generator.
-
-Linux and macOS get a bash script (bash 3.2 compatible, as shipped with macOS); Windows
-gets PowerShell (see :mod:`remediate_windows`). The bash script:
-
-* runs in **dry-run mode** unless invoked with ``--apply``;
-* requires root when applying;
-* backs up every file it touches to ``/var/backups/deb-sec-audit-<timestamp>/``;
-* writes sysctl settings to a dedicated drop-in and validates ``sshd -t`` before
-  reloading, restoring the backup automatically if validation fails; a drop-in it
-  writes again keeps the settings an earlier run put there;
-* enables unattended security upgrades through a late-sorting APT drop-in
-  (APT applies the *last* value it reads) on Debian/Ubuntu, or dnf-automatic on
-  RHEL-family systems;
-* reloads ``ssh.service`` or ``sshd.service``, whichever the host uses, if it is
-  running (a socket-started sshd reads the new settings when it next starts), and
-  logs a warning to restart sshd by hand when it runs another way (no systemd).
-
-On macOS it turns on the Application Firewall, stealth mode, Gatekeeper and the
-automatic Software Update settings, disables the guest account and automatic login,
-and hardens ``sshd_config`` when Remote Login is on.
-
-AppArmor, SELinux, mount, firewall, SUID, systemd and SUSE update findings on Linux,
-and FileVault, SIP, screen lock and sharing services on macOS, are listed as commented
-manual-review guidance. Nothing here modifies the live system; it only renders text.
-"""
-
 from __future__ import annotations
 
 import os
@@ -69,14 +42,12 @@ MANUAL_CATEGORIES = frozenset(
         "selinux",
         "mac",
         "filesystem",
-        # laptop and desktop controls (see endpoint.py): no safe automatic fix
         "encryption",
         "integrity",
         "session",
         "accounts",
     }
 )
-#: Update controls that have no safe automatic fix and are listed for manual review.
 MANUAL_CONTROLS = frozenset({"zypper.automatic-updates", "updates.automatic"})
 
 _HEADER = """#!/usr/bin/env bash
@@ -146,7 +117,6 @@ else
 fi
 """
 
-#: Rewriting a drop-in must not drop the settings an earlier run wrote there.
 _KEPT_SETTINGS = r"""
 kept_settings() {
     # kept_settings <file> <ssh|sysctl> <key>...: print every setting in <file> except
@@ -179,10 +149,6 @@ kept_settings() {
 def _left_alone(
     checks: Sequence[CheckResult], control_id: str, left_alone: Collection[str] = ()
 ) -> bool:
-    """Whether the policy waived ``control_id`` or switched it off: it is not remediated.
-
-    ``left_alone`` (from the policy) also covers a waived control that passes now.
-    """
     return control_id in left_alone or any(
         c.control_id == control_id
         and (c.status == WAIVED or (c.status == SKIP and c.evidence == DISABLED_EVIDENCE))
@@ -211,14 +177,8 @@ def _sysctl_section(
             f"#   {ctl.key}: current={one_line(actual)} expected={ctl.expected}  ({ctl.title})"
         )
     redirects = expected[f"sysctl.{ACCEPT_REDIRECTS}"].expected
-    # With forwarding off, an interface accepts ICMP redirects if "all" or its own value
-    # (taken from "default") is 1, so both are set.
     no_redirects = [(ACCEPT_REDIRECTS, redirects), (REDIRECTS_DEFAULT, redirects)]
     forward = any(c.key == IP_FORWARD for c in ctls)
-    # Turning forwarding off makes the kernel accept ICMP redirects again (it sets
-    # all.accept_redirects to the opposite value), and sysctl applies the lines in order:
-    # so they come right after ip_forward, even if they passed, unless the policy keeps
-    # them as they are.
     after_forward = forward and not _left_alone(checks, f"sysctl.{ACCEPT_REDIRECTS}", left_alone)
     settings: list[tuple[str, str]] = []
     for ctl in ctls:
@@ -240,8 +200,6 @@ def _sysctl_section(
             else f"# {ACCEPT_REDIRECTS} is left as it is (waived or switched off by the "
             "policy): turning forwarding off makes the kernel accept ICMP redirects again."
         )
-    # An earlier run's setting for a control the policy now leaves alone is dropped, so
-    # that the file does not enforce it (ip_forward = 0 on a Docker host, for example).
     dropped = [
         k
         for c in SYSCTL_CONTROLS
@@ -275,12 +233,9 @@ def _ssh_section(
     if not keys:
         return []
     lower = {v: k for k, v in SSHD_CANONICAL.items()}
-    # An earlier run's line for a control the policy now leaves alone is dropped.
     dropped = [lower[v] for cid, v in canonical.items() if _left_alone(checks, cid, left_alone)]
     settings = [f"{k} {_ssh_fix_value(lower[k], limits)}" for k in keys]
     body = "\\n".join(["# Managed by deb-sec-audit", *settings])
-    # sshd honours the first occurrence of a keyword, so prepending overrides later lines
-    # while leaving Match blocks untouched.
     sed_cmds = " ".join(f"-e '1i {s}'" for s in settings)
     lines = [
         "",
@@ -306,7 +261,6 @@ def _ssh_section(
         r'        line ~ /^include[ \t]+(\/etc\/ssh\/)?sshd_config\.d\// { print "yes"; exit }',
         r'        line ~ /^match[ \t]/ { print "no"; exit }',
         r'        { split(line, f, /[ \t=]+/); if (f[1] in want) { print "no"; exit } }',
-        # Fedora and RHEL let only root read sshd_config: a dry-run as a user goes on.
         "    ' /etc/ssh/sshd_config)\" || include_first=unreadable",
         '    if [[ "${include_first}" == "unreadable" ]]; then',
         '        log "WARNING: cannot read /etc/ssh/sshd_config: run the script with sudo to see '
@@ -466,7 +420,6 @@ def _current_line(check: CheckResult) -> str:
 
 
 def _manual_comments(checks: Sequence[CheckResult]) -> list[str]:
-    """Comment lines for findings left to a person; each value stays on its line."""
     lines = []
     for check in checks:
         lines.append(f"# [{check.control_id}] {one_line(check.title)}")
@@ -496,17 +449,12 @@ def _manual_section(failed: Sequence[CheckResult], unexpected_suid: Sequence[str
     return lines
 
 
-# --------------------------------------------------------------------------------------
-# macOS
-# --------------------------------------------------------------------------------------
-
 _SU_PLIST = "/Library/Preferences/com.apple.SoftwareUpdate"
 _LOGINWINDOW_PLIST = "/Library/Preferences/com.apple.loginwindow"
 _RULE = "# =============================================================================="
 
 
 def _prepend_portable(settings: Sequence[str]) -> list[str]:
-    """Prepend lines to sshd_config without GNU ``sed -i`` (BSD sed differs on macOS)."""
     quoted = " ".join(f"'{s}'" for s in settings)
     return [
         '        if [[ "${APPLY}" -eq 1 ]]; then',
@@ -606,11 +554,6 @@ def _macos_sections(
     return lines
 
 
-# --------------------------------------------------------------------------------------
-# Entry points
-# --------------------------------------------------------------------------------------
-
-
 def generate_script(
     checks: Sequence[CheckResult],
     unexpected_suid: Sequence[str] = (),
@@ -619,14 +562,6 @@ def generate_script(
     limits: Limits = DEFAULT_LIMITS,
     left_alone: Collection[str] = (),
 ) -> str:
-    """Render the remediation script for the failed checks (deterministic output).
-
-    ``system`` is ``linux`` or ``darwin`` (bash) or ``windows`` (PowerShell).
-    ``patch`` (Windows and macOS) adds the missing OS updates to the manual list, and
-    ``limits`` are the policy thresholds to set. Controls the policy waived or switched
-    off are left alone; ``left_alone`` names them all (see
-    :meth:`PolicyOutcome.left_alone`), including waived ones that pass now.
-    """
     if system == "windows":
         return generate_powershell_script(checks, patch, limits)
     failed = [c for c in checks if c.status == FAIL]
@@ -657,7 +592,6 @@ def write_script(
     limits: Limits = DEFAULT_LIMITS,
     left_alone: Collection[str] = (),
 ) -> Path:
-    """Write the script; PowerShell gets a UTF-8 BOM and CRLF for Windows PowerShell 5.1."""
     path.parent.mkdir(parents=True, exist_ok=True)
     content = generate_script(checks, unexpected_suid, system, patch, limits, left_alone)
     if system == "windows":

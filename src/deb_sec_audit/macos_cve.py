@@ -1,19 +1,3 @@
-"""macOS CVE scan backed by the SOFA feed (Simple Organized Feed for Apple Software
-Updates, maintained by the Mac Admins Open Source community).
-
-SOFA lists every macOS security release with the CVEs Apple fixed in it and which
-of them were actively exploited. A CVE is **missing** on this Mac when it is fixed by
-a release of the installed major version (macOS 26.x for 26.7.2) that is newer than
-the installed version. Each missing release becomes one finding.
-
-Apple publishes no CVSS scores, so scores come from the CVE records (CISA's ADP adds
-CVSS v3.1 to most Apple CVEs). Exploited flags are SOFA's plus the CISA KEV catalog.
-
-Apple patches the newest macOS version and, in practice, the two before it: a Mac on
-an older major version is reported as unsupported, since CVEs fixed in newer majors
-may still affect it.
-"""
-
 from __future__ import annotations
 
 import re
@@ -42,7 +26,6 @@ from deb_sec_audit.os_advisories import (
 
 SOFA_URL = "https://sofafeed.macadmins.io/v1/macos_data_feed.json"
 SOFA_FEED = "sofa"
-#: Apple ships security fixes for the newest macOS and (in practice) the two before it.
 SUPPORTED_MAJORS = 3
 
 _VERSION = re.compile(r"^\s*(\d+(?:\.\d+)*)\s*(?:\(([a-z])\))?\s*$")
@@ -51,10 +34,6 @@ VersionKey = tuple[tuple[int, int, int], str]
 
 
 def version_key(text: str) -> VersionKey | None:
-    """``"26.7.2"`` -> ``((26, 7, 2), "")``; ``"13.4.1 (a)"`` -> ``((13, 4, 1), "a")``.
-
-    The letter of a Rapid Security Response sorts after the release it patches.
-    """
     match = _VERSION.match(str(text or ""))
     if match is None:
         return None
@@ -67,7 +46,6 @@ def version_key(text: str) -> VersionKey | None:
 class MacHost:
     version: str
     build: str = ""
-    #: ``ProductVersionExtra``: a Rapid Security Response such as ``(a)``.
     rsr: str = ""
 
     @property
@@ -91,7 +69,6 @@ def mac_host(os_facts: dict[str, Any]) -> MacHost | None:
 
 
 def slim_feed(data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Keep the OS versions, their releases, CVEs and exploited flags from SOFA."""
     out: list[dict[str, Any]] = []
     for entry in data.get("OSVersions") or []:
         if not isinstance(entry, dict):
@@ -174,7 +151,6 @@ def scan_macos(
     client: FeedClient | None = None,
     offline: bool = False,
 ) -> CVEScanResult:
-    """Find the CVEs fixed in macOS releases newer than this Mac's version."""
     result = CVEScanResult(
         ecosystem="Apple:macOS",
         ecosystems=["Apple:macOS"],
@@ -242,7 +218,7 @@ def _evaluate(
     newer = sorted(
         (r for r in entry["releases"] if (version_key(r["version"]) or host_key) > host_key),
         key=lambda r: version_key(r["version"]) or host_key,
-    )  # oldest first: each CVE is attributed to the first release that fixes it
+    )
     patch.checked_releases = [r["version"] for r in reversed(newer)] or [host.label]
     patch.missing_updates = [r["name"] for r in reversed(newer)]
     patch.determined = True

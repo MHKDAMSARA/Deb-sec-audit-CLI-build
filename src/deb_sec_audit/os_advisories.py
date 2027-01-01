@@ -1,15 +1,3 @@
-"""Advisory feeds shared by the Windows and macOS CVE scans.
-
-* **CISA Known Exploited Vulnerabilities (KEV)**: CVEs exploited in the wild (also
-  applied to Linux OSV results).
-* **CVE records** from the CVE Program's ``cvelistV5`` repository: CVSS scores and a
-  one-line impact statement. Apple publishes no CVSS, but CISA's ADP adds a CVSS v3.1
-  score to most Apple CVE records.
-
-Everything is cached in the scanner's SQLite database (``feed_cache``), so offline
-scans keep working with the last data fetched.
-"""
-
 from __future__ import annotations
 
 import re
@@ -28,18 +16,14 @@ KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulner
 CVE_RECORDS_URL = "https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves"
 KEV_FEED = "kev"
 CVE_FEED = "cve-record"
-#: Scored CVE records are re-read weekly; unscored ones daily (CISA may add a score).
 CVE_SCORED_TTL = 7 * 24 * 60 * 60
 CVE_UNSCORED_TTL = 24 * 60 * 60
 
 _CVE_ID = re.compile(r"CVE-(\d{4})-(\d{4,})")
-#: Preference order: CVSS v3.x (what the severity bands are defined on), then v4.0.
 _CVSS_KEYS: tuple[tuple[str, ...], ...] = (("cvssV3_1", "cvssV3_0"), ("cvssV4_0",))
 
 
 class FeedClient:
-    """Small synchronous HTTP client for the advisory feeds (injectable transport)."""
-
     def __init__(
         self,
         *,
@@ -71,8 +55,6 @@ class FeedClient:
         return response.json()
 
     def get_many(self, urls: Sequence[str]) -> dict[str, Any]:
-        """Fetch several URLs concurrently; a failed URL maps to its exception."""
-
         def fetch(url: str) -> tuple[str, Any]:
             try:
                 return url, self.get_json(url)
@@ -83,15 +65,9 @@ class FeedClient:
             return dict(pool.map(fetch, urls))
 
 
-# --------------------------------------------------------------------------------------
-# CISA KEV
-# --------------------------------------------------------------------------------------
-
-
 def load_kev(
     cache: LocalOSVCache, client: FeedClient | None, *, offline: bool
 ) -> tuple[frozenset[str], str | None]:
-    """CVE IDs in the KEV catalog, and a note when they are missing or stale."""
     cached = cache.get_feed(KEV_FEED, "catalog")
     cached_ids = frozenset(cached[0].get("ids", [])) if cached else None
     if cached is not None and (offline or cache.fresh(cached[1])):
@@ -120,11 +96,6 @@ def flag_known_exploited(
     offline: bool,
     client: FeedClient | None = None,
 ) -> None:
-    """Mark the Linux (OSV) advisories whose CVEs are in CISA KEV as exploited.
-
-    OSV records carry no such flag (the Windows and macOS scans set it themselves);
-    the correlator then rates every such package CRITICAL.
-    """
     if not result.findings:
         return
     http = None if offline else (client or FeedClient())
@@ -149,15 +120,8 @@ def _flag_finding(finding: PackageFinding, kev: frozenset[str]) -> PackageFindin
     return replace(finding, vulnerabilities=vulns)
 
 
-# --------------------------------------------------------------------------------------
-# CVE records (CVSS)
-# --------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class CVEDetails:
-    """What a CVE record adds: a CVSS score (if any provider scored it) and an impact."""
-
     score: float | None = None
     vector: str = ""
     provider: str = ""
@@ -183,7 +147,6 @@ class CVEDetails:
 
 
 def cve_record_url(cve: str) -> str | None:
-    """``CVE-2026-112410`` -> ``.../cves/2026/112xxx/CVE-2026-112410.json``."""
     match = _CVE_ID.fullmatch(cve)
     if match is None:
         return None
@@ -192,13 +155,11 @@ def cve_record_url(cve: str) -> str | None:
 
 
 def impact_statement(description: str) -> str:
-    """The last sentence of a CVE description (Apple ends with the impact)."""
     sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", description.strip()) if s.strip()]
     return sentences[-1][:200] if sentences else ""
 
 
 def details_from_record(record: dict[str, Any]) -> CVEDetails:
-    """CVSS (CNA first, then ADPs such as CISA-ADP; v3.x before v4.0) and impact."""
     containers = record.get("containers") or {}
     cna = containers.get("cna") or {}
     blocks = [cna, *(containers.get("adp") or [])]
@@ -234,7 +195,6 @@ def load_cve_details(
     *,
     offline: bool,
 ) -> tuple[dict[str, CVEDetails], list[str]]:
-    """Details for ``cves``: cache first, then the CVE record repository."""
     wanted = sorted(set(cves))
     cached = cache.get_feeds(CVE_FEED, wanted)
     details: dict[str, CVEDetails] = {}
@@ -244,7 +204,7 @@ def load_cve_details(
         if entry is not None:
             item = CVEDetails.from_payload(entry[0])
             ttl = CVE_SCORED_TTL if item.score is not None else CVE_UNSCORED_TTL
-            details[cve] = item  # kept as a fallback when a refresh fails
+            details[cve] = item
             if offline or cache.fresh(entry[1], ttl):
                 continue
         refresh.append(cve)
@@ -263,7 +223,7 @@ def load_cve_details(
     for url, outcome in client.get_many(sorted(urls)).items():
         cve = urls[url]
         if isinstance(outcome, httpx.HTTPStatusError) and outcome.response.status_code == 404:
-            outcome = {}  # not published yet: remember it as unscored
+            outcome = {}
         if isinstance(outcome, Exception):
             failed += 1
             continue

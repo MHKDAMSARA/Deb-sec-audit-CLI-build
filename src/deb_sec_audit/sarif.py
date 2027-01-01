@@ -1,21 +1,3 @@
-"""SARIF v2.1.0 export for GitHub Code Scanning and other SARIF consumers.
-
-One run is produced with:
-
-* a rule per failed hardening control and a result per failure (unexpected
-  SUID/SGID binaries get one result each), located at the ``file:line`` that set
-  the observed value when known;
-* a rule per OSV advisory and a result per affected binary package, located at
-  ``var/lib/dpkg/status`` with the package as a logical location. Each result
-  carries the policy tier, ``R_eff`` and its multipliers in ``properties``.
-
-Paths are emitted relative to the ``ROOTPATH`` base (``file:///``) because the
-audited files live on the host, not in a repository. ``security-severity`` (used
-by GitHub to rank alerts) is the advisory base score, or the band midpoint of a
-control's severity. The output is deterministic: rules and results are sorted
-and no timestamps are embedded.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -38,13 +20,11 @@ TOOL_NAME = "deb-sec-audit"
 TOOL_URI = "https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build"
 ROOT_BASE_ID = "ROOTPATH"
 DPKG_STATUS_URI = "var/lib/dpkg/status"
-#: Where each package manager records installed packages (the location of CVE results).
 PACKAGE_DB_URI: dict[str, str] = {
     "dpkg": DPKG_STATUS_URI,
     "rpm": "var/lib/rpm/rpmdb.sqlite",
     "apk": "lib/apk/db/installed",
 }
-#: Where the OS records its own build (the location of Windows and macOS CVE results).
 OS_VERSION_URI: dict[str, str] = {
     "msrc": "HKLM/SOFTWARE/Microsoft/Windows%20NT/CurrentVersion",
     "apple": "System/Library/CoreServices/SystemVersion.plist",
@@ -72,7 +52,6 @@ _FALLBACK_URI: dict[str, str] = {
 
 
 def to_uri(path: str) -> str:
-    """Absolute host path -> URI reference relative to ``ROOTPATH`` (``file:///``)."""
     posix = re.sub(r"^[A-Za-z]:", "", path.replace("\\", "/")).lstrip("/")
     return quote(posix, safe="/-._~")
 
@@ -111,11 +90,6 @@ def _clean(props: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in props.items() if v is not None}
 
 
-# --------------------------------------------------------------------------------------
-# Rules
-# --------------------------------------------------------------------------------------
-
-
 def _control_rule(check: CheckResult) -> dict[str, Any]:
     severity = check.severity if check.severity in LEVEL_FOR_SEVERITY else "MEDIUM"
     remediation = check.remediation or "See the deb-sec-audit documentation."
@@ -143,7 +117,7 @@ def _advisory_rule(vuln: Vulnerability) -> dict[str, Any]:
     summary = vuln.summary or f"Security advisory {vuln.id}"
     description = f"{vuln.id}{f' ({cves})' if cves else ''}: {summary}"
     uri = vuln.url or f"https://osv.dev/vulnerability/{quote(vuln.id, safe='-._~:')}"
-    if vuln.fixed_in:  # Windows KB or macOS release
+    if vuln.fixed_in:
         fix = f"Install {vuln.fixed_in} or any later update."
         fix_md = f"Install **{vuln.fixed_in}** or any later update."
     else:
@@ -179,11 +153,6 @@ def _advisory_rule(vuln: Vulnerability) -> dict[str, Any]:
             }
         ),
     }
-
-
-# --------------------------------------------------------------------------------------
-# Results
-# --------------------------------------------------------------------------------------
 
 
 def _control_results(
@@ -223,7 +192,7 @@ def _control_results(
                 "partialFingerprints": {FINGERPRINT_KEY: _fingerprint(check.control_id, uri)},
                 "properties": properties,
             }
-            if check.status == WAIVED:  # an accepted risk with an expiry date (policy file)
+            if check.status == WAIVED:
                 result["suppressions"] = [
                     {"kind": "external", "status": "accepted", "justification": check.evidence}
                 ]
@@ -251,7 +220,6 @@ def _vulnerability_results(
         finding = findings.get((risk.package, risk.version))
         if finding is None:
             continue
-        # Several installed versions of one name (e.g. RPM kernels) need distinct identities.
         identity = (
             finding.package
             if names[finding.package] == 1
@@ -265,7 +233,7 @@ def _vulnerability_results(
         for vuln in finding.vulnerabilities:
             rules.setdefault(vuln.id, _advisory_rule(vuln))
             cves = f" ({', '.join(vuln.cves)})" if vuln.cves else ""
-            if finding.resolution in OS_VERSION_URI:  # the OS itself (Windows / macOS)
+            if finding.resolution in OS_VERSION_URI:
                 affected = (
                     f"{finding.source} {finding.version} is affected by {vuln.id} "
                     f"({finding.package}: {vuln.summary or 'security vulnerability'}); "
@@ -314,11 +282,6 @@ def _vulnerability_results(
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Document
-# --------------------------------------------------------------------------------------
-
-
 def build_sarif(
     hardening: HardeningReport,
     cve: CVEScanResult | None,
@@ -330,7 +293,6 @@ def build_sarif(
     package_manager: str = "dpkg",
     distro: str | None = None,
 ) -> dict[str, Any]:
-    """Build a SARIF v2.1.0 log (as a dict) for one scan."""
     rules: dict[str, dict[str, Any]] = {}
     results = _control_results(hardening, rules)
     if cve is not None:

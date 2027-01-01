@@ -155,9 +155,6 @@ def test_load_snapshot_validation(tmp_path: Path) -> None:
         load_snapshot(tmp_path / "missing.json")
 
 
-# ---------------------------------------------------------------- CLI diff exit codes
-
-
 def test_cli_diff_exit_codes(tmp_path: Path) -> None:
     base, same, changed = tmp_path / "base.json", tmp_path / "same.json", tmp_path / "changed.json"
     save_snapshot(snap(make_report()), base)
@@ -179,9 +176,6 @@ def test_cli_diff_exit_codes(tmp_path: Path) -> None:
     assert missing.exit_code == 3
 
 
-# ---------------------------------------------------------------- remediation
-
-
 def test_remediation_script_content(tmp_path: Path) -> None:
     report = make_report(ip_forward="1", root_login="yes")
     script = generate_script(report.checks)
@@ -191,9 +185,8 @@ def test_remediation_script_content(tmp_path: Path) -> None:
     assert "net.ipv4.ip_forward = 0" in script
     assert "PermitRootLogin no" in script
     assert "sshd -t" in script
-    # backups must precede the writes they protect
     assert script.index("backup /etc/sysctl.d/") < script.index("write_file /etc/sysctl.d/")
-    assert script == generate_script(report.checks)  # deterministic
+    assert script == generate_script(report.checks)
 
     path = write_script(report.checks, tmp_path / "out" / "remediate.sh")
     assert "\r\n" not in path.read_text(encoding="utf-8")
@@ -211,7 +204,6 @@ def _sysctl_check(key: str, actual: str, expected: str = "0") -> CheckResult:
 
 
 def _sysctl_drop_in(script: str) -> list[str]:
-    """The settings the script writes now (an earlier run's settings come before them)."""
     line = script.split("write_file /etc/sysctl.d/99-deb-sec-audit.conf", 1)[1]
     new = line.split("\n", 1)[0].rsplit("printf '\\n", 1)[1].rsplit("')", 1)[0]
     return new.split("\\n")
@@ -228,9 +220,6 @@ NO_REDIRECTS = [
 def test_turning_forwarding_off_keeps_icmp_redirects_off(
     redirects: str, forward_first: bool
 ) -> None:
-    # Linux accepts ICMP redirects again when ip_forward goes from 1 to 0 (a Docker
-    # host), so the drop-in sets accept_redirects after ip_forward, even if it passed:
-    # for "all" and for "default", which the interfaces follow.
     checks = [
         _sysctl_check("net.ipv4.ip_forward", "1"),
         _sysctl_check("net.ipv4.conf.all.accept_redirects", redirects),
@@ -271,8 +260,6 @@ def test_icmp_redirects_the_policy_waived_or_switched_off_are_left_alone(
 
 
 def test_a_waiver_for_icmp_redirects_counts_even_when_they_pass() -> None:
-    # A Docker host: forwarding on, so "all" is 0 and the check passes, and the waiver
-    # does not change its status. The fix script must still leave redirects alone.
     checks = [
         _sysctl_check("net.ipv4.ip_forward", "1"),
         _sysctl_check("net.ipv4.conf.all.accept_redirects", "0"),
@@ -280,7 +267,6 @@ def test_a_waiver_for_icmp_redirects_counts_even_when_they_pass() -> None:
     script = generate_script(checks, left_alone={"sysctl.net.ipv4.conf.all.accept_redirects"})
     assert _sysctl_drop_in(script) == ["net.ipv4.ip_forward = 0"]
     assert "accept_redirects is left as it is" in script
-    # An earlier run's lines for it are dropped from the file, so it no longer sets them.
     assert (
         "kept_settings /etc/sysctl.d/99-deb-sec-audit.conf sysctl net.ipv4.ip_forward "
         "net.ipv4.conf.all.accept_redirects net.ipv4.conf.default.accept_redirects;"
@@ -288,8 +274,6 @@ def test_a_waiver_for_icmp_redirects_counts_even_when_they_pass() -> None:
 
 
 def test_an_earlier_fix_the_policy_now_waives_is_dropped_from_the_drop_ins() -> None:
-    # ip_forward = 0 from an earlier run must not come back on a host that now needs
-    # forwarding (Docker) and waived it; the same for an SSH setting.
     checks = [
         CheckResult("sysctl.net.ipv4.ip_forward", "kernel", "f", "0", "1", WAIVED),
         _sysctl_check("fs.suid_dumpable", "1"),
@@ -311,11 +295,8 @@ def test_an_earlier_fix_the_policy_now_waives_is_dropped_from_the_drop_ins() -> 
 def test_ssh_fix_prepares_sshd_and_reloads_only_a_running_one() -> None:
     root_login = CheckResult("ssh.PermitRootLogin", "ssh", "sshd", "no", "yes", FAIL)
     script = generate_script([root_login])
-    # Ubuntu can start sshd from a socket: sshd -t needs /run/sshd, which may not exist.
-    # If it cannot be made, the script goes on, so that sshd -t can put the backup back.
     mkdir = 'mkdir -p -m 0755 /run/sshd || log "WARNING: could not create /run/sshd"'
     assert script.index(mkdir) < script.index("if ! sshd -t; then")
-    # systemctl is used only where systemd runs; any other running sshd needs a restart.
     reload = script.index('if systemctl is-active --quiet "${ssh_unit}"; then')
     assert script.index("[[ -d /run/systemd/system ]]") < reload
     assert "elif pgrep -x sshd >/dev/null 2>&1; then" in script
@@ -339,13 +320,13 @@ def test_rewritten_drop_ins_keep_what_an_earlier_run_wrote() -> None:
 
 
 def _bash() -> str | None:
-    if sys.platform == "win32":  # avoid the WSL launcher in System32
+    if sys.platform == "win32":
         git_bash = Path(
             os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Git", "bin", "bash.exe"
         )
         return str(git_bash) if git_bash.exists() else None
     if sys.platform == "darwin":
-        return "/bin/bash"  # bash 3.2, as shipped with macOS
+        return "/bin/bash"
     return shutil.which("bash")
 
 
@@ -368,7 +349,6 @@ def test_kept_settings_leaves_out_the_keys_being_set(tmp_path: Path) -> None:
             "set -euo pipefail",
             _KEPT_SETTINGS,
             r'''printf '[%s]\n' "$(kept_settings sysctl.conf sysctl net.ipv4.ip_forward x.y)"''',
-            # A Match block is kept whole, even the keys being set (they apply only there).
             r"""printf '[%s]\n' "$(kept_settings ssh.conf ssh """
             r'''MaxAuthTries PasswordAuthentication)"''',
             r'''printf '[%s]\n' "$(kept_settings missing.conf ssh MaxAuthTries)"''',
@@ -426,7 +406,6 @@ def test_linux_script_is_valid_bash_and_dry_runs() -> None:
 
 @pytest.mark.skipif(_bash() is None, reason="bash not available")
 def test_a_dry_run_goes_on_when_it_cannot_read_sshd_config(tmp_path: Path) -> None:
-    # Fedora and RHEL let only root read sshd_config; here the file cannot be opened.
     root_login = CheckResult("ssh.PermitRootLogin", "ssh", "sshd", "no", "yes", FAIL)
     script = generate_script([root_login]).replace("/etc/ssh/sshd_config", "./sshd_config")
     script = script.replace("' ./sshd_config)\"", "' ./unreadable)\"")

@@ -1,17 +1,3 @@
-"""Platform and Linux distribution detection.
-
-Maps the running operating system and ``/etc/os-release`` to a distribution
-*family*, its package manager, the mandatory-access-control LSM it normally
-ships with, and the OSV ecosystem strings its advisories are published under.
-Windows and macOS are their own families with native host checks (no OSV data).
-
-Every ecosystem string produced here was verified against the live OSV API: an
-unknown ecosystem makes OSV reject the whole query batch (HTTP 400), so only
-known-good spellings are ever emitted. Distributions without OSV data (Fedora,
-CentOS Stream, Oracle Linux, Amazon Linux, Arch, ...) still get every hardening
-check; only CVE scanning is skipped for them.
-"""
-
 from __future__ import annotations
 
 import re
@@ -32,7 +18,6 @@ FAMILY_OTHER = "other"
 FAMILY_WINDOWS = "windows"
 FAMILY_MACOS = "macos"
 
-#: Operating systems with native host checks.
 SUPPORTED_SYSTEMS = frozenset({"linux", "windows", "darwin"})
 
 _FAMILY_BY_ID: dict[str, str] = {
@@ -82,8 +67,6 @@ PACKAGE_MANAGER: dict[str, str] = {
     FAMILY_OTHER: "unknown",
 }
 
-#: The MAC LSM a family ships enabled by default (used when the kernel's
-#: active-LSM list cannot be read).
 EXPECTED_MAC: dict[str, str] = {
     FAMILY_DEBIAN: "apparmor",
     FAMILY_SUSE: "apparmor",
@@ -92,7 +75,6 @@ EXPECTED_MAC: dict[str, str] = {
     FAMILY_OPENEULER: "selinux",
 }
 
-#: Automatic-update mechanism audited per family.
 UPDATE_MECHANISM: dict[str, str] = {
     FAMILY_DEBIAN: "apt",
     FAMILY_RHEL: "dnf",
@@ -104,9 +86,7 @@ UPDATE_MECHANISM: dict[str, str] = {
 
 @dataclass(frozen=True)
 class Platform:
-    """What the auditor is running on."""
-
-    system: str  # "linux", "windows", "darwin" or another sys.platform-derived name
+    system: str
     distro_id: str = ""
     version_id: str = ""
     pretty_name: str = ""
@@ -115,7 +95,6 @@ class Platform:
 
     @property
     def supported(self) -> bool:
-        """Native host checks exist for Linux, Windows and macOS."""
         return self.system in SUPPORTED_SYSTEMS
 
     @property
@@ -132,7 +111,6 @@ class Platform:
 
     @property
     def ecosystem(self) -> str | None:
-        """Primary OSV ecosystem, if OSV publishes data for this distribution."""
         return self.ecosystems[0] if self.ecosystems else None
 
     def to_dict(self) -> dict[str, Any]:
@@ -151,7 +129,6 @@ class Platform:
 
 
 def current_system(platform: str | None = None) -> str:
-    """Normalise ``sys.platform`` to ``linux``, ``windows``, ``darwin`` or itself."""
     value = platform or sys.platform
     if value.startswith("linux"):
         return "linux"
@@ -177,7 +154,6 @@ def _major(version_id: str) -> str | None:
 
 
 def detect_ecosystems(os_release: dict[str, str]) -> tuple[str, ...]:
-    """OSV ecosystem strings for a distribution, most specific first; ``()`` if none."""
     distro = os_release.get("ID", "").strip().lower()
     version_id = os_release.get("VERSION_ID", "").strip()
     major = _major(version_id)
@@ -216,7 +192,6 @@ def detect_ecosystems(os_release: dict[str, str]) -> tuple[str, ...]:
     if distro == "mageia" and major:
         return (f"Mageia:{major}",)
     if distro == "openeuler" and re.fullmatch(r"\d{2}\.\d{2}", version_id):
-        # VERSION="22.03 (LTS-SP4)" -> openEuler:22.03-LTS-SP4; innovation releases have no data.
         match = re.search(r"\((LTS[^)]*)\)", os_release.get("VERSION", ""))
         return (f"openEuler:{version_id}-{match.group(1)}",) if match else ()
     if distro == "wolfi":
@@ -227,7 +202,6 @@ def detect_ecosystems(os_release: dict[str, str]) -> tuple[str, ...]:
 
 
 def detect_platform(os_release: dict[str, str], system: str | None = None) -> Platform:
-    """Build a :class:`Platform` from ``os-release`` data and the OS name."""
     name = system or current_system()
     if name == "windows":
         return Platform(

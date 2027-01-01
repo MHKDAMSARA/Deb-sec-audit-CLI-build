@@ -1,5 +1,3 @@
-"""Shared pytest fixtures and fakes. All data is generic/synthetic."""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
@@ -44,7 +42,6 @@ def systemctl_show(
 
 
 def write_tree(root: Path, files: dict[str, str]) -> Path:
-    """Create ``files`` (relative path -> content) under ``root``; returns ``root``."""
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -53,8 +50,6 @@ def write_tree(root: Path, files: dict[str, str]) -> Path:
 
 
 class FakeRunner:
-    """Deterministic command runner keyed by the argv prefix."""
-
     def __init__(self, responses: dict[tuple[str, ...], CommandResult | None]) -> None:
         self.responses = responses
         self.calls: list[tuple[str, ...]] = []
@@ -76,11 +71,6 @@ def ok(stdout: str) -> CommandResult:
 def isolated_cache_and_network(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No test touches the user's advisory cache or the real network.
-
-    Tests that exercise HTTP pass an ``httpx.MockTransport``; anything that would
-    reach a real server (OSV, MSRC, SOFA, CVE records, CISA KEV) fails at once.
-    """
     monkeypatch.setenv("DEB_SEC_AUDIT_CACHE_DB", str(tmp_path_factory.mktemp("cache") / "osv.db"))
 
     def no_network(self: httpx.HTTPTransport, request: httpx.Request) -> httpx.Response:
@@ -91,8 +81,6 @@ def isolated_cache_and_network(
 
 @pytest.fixture
 def make_proc(tmp_path: Path) -> Callable[[dict[str, str]], Path]:
-    """Create a fake ``/proc`` tree with the given sysctl values."""
-
     def _make(values: dict[str, str]) -> Path:
         root = tmp_path / "proc"
         for key, value in values.items():

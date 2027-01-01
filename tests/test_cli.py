@@ -1,5 +1,3 @@
-"""CLI behaviour on every platform: banner, version, Windows/macOS handling, Linux path."""
-
 from __future__ import annotations
 
 import io
@@ -78,19 +76,18 @@ def test_bare_command_prints_help_without_banner_when_piped() -> None:
     result = CliRunner().invoke(app, [])
     assert result.exit_code == 0
     assert "scan" in result.output and "diff" in result.output
-    assert logo_lines()[0] not in result.output  # CliRunner output is not a terminal
+    assert logo_lines()[0] not in result.output
 
 
 @pytest.mark.parametrize("args", [["--help"], ["scan", "--help"], ["schedule", "--help"]])
 def test_help_shows_no_value_for_flags_and_posix_defaults(args: list[str]) -> None:
     result = CliRunner().invoke(app, args, env={"COLUMNS": "200"})
     assert result.exit_code == 0, result.output
-    # typer colours its help on GitHub Actions, and "--force" comes out as "-" + "-force".
     text = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
-    assert "<bool>" not in text  # typer 0.29 shows it after every flag
+    assert "<bool>" not in text
     if args[0] == "scan":
         assert "Alternate /proc tree" in text and "Alternate /sys tree" in text
-        assert "\\proc" not in text and "\\sys" not in text  # a Windows Path
+        assert "\\proc" not in text and "\\sys" not in text
     if args[0] == "schedule":
         assert "--force" in text
 
@@ -145,7 +142,7 @@ def test_scan_on_windows_runs_native_controls(
         for r in doc["runs"][0]["results"]
     }
     assert "HKLM/SYSTEM/CurrentControlSet/Control/Lsa" in uris
-    assert "HKLM/SOFTWARE/Microsoft/Windows%20NT/CurrentVersion" in uris  # OS CVEs
+    assert "HKLM/SOFTWARE/Microsoft/Windows%20NT/CurrentVersion" in uris
     assert doc["runs"][0]["properties"]["distro"] == "windows"
 
     snapshot = json.loads(baseline.read_text(encoding="utf-8"))
@@ -272,8 +269,6 @@ def test_scan_linux_path_reports_distro_family(
 def test_fix_script_leaves_a_waived_passing_control_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # A Docker host: forwarding on, so ICMP redirects pass and the waiver for them does
-    # not change their status. Turning forwarding off must still leave them alone.
     monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     os_release = tmp_path / "os-release"
     os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\nPRETTY_NAME="Ubuntu 24.04"\n')

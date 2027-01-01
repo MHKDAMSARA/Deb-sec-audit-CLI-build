@@ -43,9 +43,6 @@ def by_id(results: list[CheckResult]) -> dict[str, CheckResult]:
     return {r.control_id: r for r in results}
 
 
-# ---------------------------------------------------------------- sysctl
-
-
 def test_sysctl_all_pass(make_proc) -> None:
     results = check_sysctl(make_proc(HARDENED_SYSCTL))
     assert len(results) == 7
@@ -78,10 +75,10 @@ def test_sysctl_missing_proc_root_skips(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("forward", "default", "status"),
     [
-        ("0", "1", FAIL),  # forwarding off: interfaces that follow "default" accept them
+        ("0", "1", FAIL),
         ("0", "0", PASS),
-        ("1", "1", PASS),  # forwarding on: "all" = 0 is enough
-        ("0", None, PASS),  # not readable: only "all" counts
+        ("1", "1", PASS),
+        ("0", None, PASS),
     ],
 )
 def test_icmp_redirects_check_the_value_interfaces_follow(
@@ -101,7 +98,6 @@ def test_icmp_redirects_check_the_value_interfaces_follow(
 
 
 def test_the_forwarding_hint_turns_icmp_redirects_off_again(make_proc) -> None:
-    # Turning forwarding off makes the kernel accept ICMP redirects again.
     checks = by_id(check_sysctl(make_proc(HARDENED_SYSCTL)))
     hint = checks["sysctl.net.ipv4.ip_forward"].remediation
     order = [
@@ -113,9 +109,6 @@ def test_the_forwarding_hint_turns_icmp_redirects_off_again(make_proc) -> None:
     assert checks["sysctl.fs.suid_dumpable"].remediation == (
         "sysctl -w fs.suid_dumpable=0 (persist in /etc/sysctl.d/99-deb-sec-audit.conf)"
     )
-
-
-# ---------------------------------------------------------------- sshd
 
 
 def test_sshd_hardened_config(tmp_path: Path) -> None:
@@ -185,9 +178,6 @@ def test_sshd_missing_file_skips(tmp_path: Path) -> None:
     assert all(r.status == SKIP for r in results)
 
 
-# ---------------------------------------------------------------- firewall
-
-
 def test_firewall_ufw_active() -> None:
     runner = FakeRunner({("ufw", "status"): ok("Status: active\n\nTo Action From\n")})
     assert check_firewall(runner).status == PASS
@@ -216,9 +206,6 @@ def test_firewall_permission_denied_skips() -> None:
     assert check_firewall(runner).status == SKIP
 
 
-# ---------------------------------------------------------------- SUID
-
-
 @pytest.mark.skipif(os.name != "posix", reason="SUID bits are POSIX-only")
 def test_suid_scan_flags_unexpected(tmp_path: Path) -> None:
     bindir = tmp_path / "bin"
@@ -239,9 +226,6 @@ def test_suid_missing_dirs_skip(tmp_path: Path) -> None:
     assert unexpected == []
 
 
-# ---------------------------------------------------------------- sockets
-
-
 def test_parse_ss_output() -> None:
     sockets = parse_ss_output(SS_OUTPUT)
     keys = {s.key: s for s in sockets}
@@ -252,13 +236,10 @@ def test_parse_ss_output() -> None:
     assert keys["tcp/0.0.0.0:22"].is_exposed
     assert keys["tcp/127.0.0.1:6379"].is_loopback
     assert keys["tcp/[::1]:5432"].is_loopback
-    assert keys["udp/127.0.0.53:53"].is_loopback  # interface scope stripped
+    assert keys["udp/127.0.0.53:53"].is_loopback
     assert keys["tcp/192.0.2.10:80"].process == "nginx"
-    assert keys["tcp/0.0.0.0:9100"].process is None  # '*' normalised, no process column
-    assert sockets == parse_ss_output(SS_OUTPUT)  # deterministic ordering
-
-
-# ---------------------------------------------------------------- systemd
+    assert keys["tcp/0.0.0.0:9100"].process is None
+    assert sockets == parse_ss_output(SS_OUTPUT)
 
 
 def test_parse_systemctl_show_sandboxed() -> None:
@@ -297,9 +278,6 @@ def test_collect_services_filters_inactive() -> None:
 
 def test_collect_services_no_systemctl() -> None:
     assert collect_services(FakeRunner({})) is None
-
-
-# ---------------------------------------------------------------- scoring / orchestration
 
 
 def test_compute_score_ignores_skips() -> None:
@@ -356,17 +334,13 @@ def test_run_hardening_audit_full(make_proc, tmp_path: Path) -> None:
     )
     assert report.systemd_available
     assert [s.unit for s in report.services] == ["ssh.service"]
-    # 7 sysctl + 6 ssh + firewall pass; 4 systemd controls fail -> 14/18
     assert report.passed == 14
     assert report.failed == 4
     assert report.score == pytest.approx(77.8)
     assert report.category_pass_ratio("kernel") == 1.0
     assert report.category_pass_ratio("systemd") == 0.0
-    assert report.category_pass_ratio("apparmor") is None  # all skipped
+    assert report.category_pass_ratio("apparmor") is None
     assert any("sshd -T unavailable" in n for n in report.notes)
-
-
-# ---------------------------------------------------------------- OpenSSH precedence
 
 
 def test_sshd_first_match_wins_with_provenance(tmp_path: Path) -> None:
@@ -382,7 +356,7 @@ def test_sshd_first_match_wins_with_provenance(tmp_path: Path) -> None:
     assert directives["passwordauthentication"].value == "no"
     assert directives["passwordauthentication"].path.endswith("sshd_config.d/10-hardening.conf")
     assert directives["passwordauthentication"].line == 2
-    assert directives["x11forwarding"].value == "yes"  # 50-cloud.conf is read before line 2
+    assert directives["x11forwarding"].value == "yes"
     assert directives["permitrootlogin"].where.endswith("sshd_config:3")
 
     results = {r.control_id: r for r in check_sshd(tmp_path / "sshd_config")}
@@ -394,7 +368,6 @@ def test_sshd_first_match_wins_with_provenance(tmp_path: Path) -> None:
 
 
 def test_sshd_match_inside_include_only_affects_that_file(tmp_path: Path) -> None:
-    # OpenSSH restores the global context after an Included file ends.
     write_tree(
         tmp_path,
         {
@@ -433,11 +406,9 @@ def test_sshd_t_effective_config_preferred(tmp_path: Path) -> None:
     pw = results["ssh.PasswordAuthentication"]
     assert pw.status == PASS and pw.actual == "no"
     assert pw.evidence.startswith("sshd -T (effective); set at")
-    # effective value disagrees with the static parse -> effective wins, both reported
     tries = results["ssh.MaxAuthTries"]
     assert tries.status == PASS and tries.actual == "3"
     assert "static parse found '6'" in tries.evidence
-    # legacy spelling normalised; unset keyword reported as default
     assert results["ssh.PermitRootLogin"].actual == "prohibit-password (default)"
 
 
@@ -458,9 +429,6 @@ def test_sshd_t_tries_usr_sbin_when_not_on_path(tmp_path: Path) -> None:
     runner = FakeRunner({("/usr/sbin/sshd", "-T"): ok(SSHD_T_OUTPUT)})
     effective = sshd_effective_config(runner, cfg)
     assert effective is not None and effective["maxauthtries"] == "3"
-
-
-# ---------------------------------------------------------------- systemd sandbox levels
 
 
 @pytest.mark.parametrize(

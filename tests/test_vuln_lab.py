@@ -1,5 +1,3 @@
-"""The reproducible vulnerable lab (examples/): fixtures, baseline drift, verifier, Docker/Make."""
-
 from __future__ import annotations
 
 import importlib.util
@@ -54,7 +52,7 @@ def test_lab_fixtures_fail_expected_controls() -> None:
     assert checks["apt.update-package-lists"].status == PASS
     assert checks["mount./dev/shm.nodev"].status == PASS
     password = checks["ssh.PasswordAuthentication"]
-    assert password.actual == "yes"  # the drop-in wins over the main file's "no"
+    assert password.actual == "yes"
     assert password.evidence.endswith("sshd_config.d/50-lab-cloud.conf:2")
     assert report.category_pass_ratio("kernel") == 0.0
 
@@ -72,7 +70,7 @@ def test_lab_baseline_stays_in_sync_and_detects_drift() -> None:
 
 def test_lab_verifier_accepts_expected_artefacts(tmp_path: Path) -> None:
     report = lab_report()
-    report.sockets = [ListeningSocket("tcp", "0.0.0.0", 22, "sshd", 100)]  # as in the container
+    report.sockets = [ListeningSocket("tcp", "0.0.0.0", 22, "sshd", 100)]
     current = build_snapshot(report, None, hostname="vuln-lab.example")
     save_snapshot(current, tmp_path / "current.json")
     drift = diff_snapshots(load_snapshot(LAB_DIR / "baseline.json"), current)
@@ -92,7 +90,7 @@ def test_lab_remediation_covers_auto_fixable_findings() -> None:
         'printf \'APT::Periodic::Update-Package-Lists "1";\\n'
         'APT::Periodic::Unattended-Upgrade "1";\''
     ) in script
-    assert "[mount./tmp.noexec]" in script  # manual-review guidance
+    assert "[mount./tmp.noexec]" in script
     assert "[apparmor.enabled]" in script
 
 

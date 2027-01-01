@@ -1,9 +1,3 @@
-"""How to install missing Windows and macOS security updates (remediation scripts).
-
-Installing OS updates restarts the computer, so the remediation scripts list them
-for manual action instead of applying them.
-"""
-
 from __future__ import annotations
 
 from deb_sec_audit._utils import one_line
@@ -14,7 +8,6 @@ CATALOG_SEARCH = "https://www.catalog.update.microsoft.com/Search.aspx?q="
 
 
 def os_update_advice(patch: OSPatchStatus | None, system: str) -> str | None:
-    """How to install the missing OS security updates; ``None`` when up to date."""
     if patch is None or not patch.missing_updates:
         return None
     if system == "windows":
@@ -28,11 +21,6 @@ def os_update_advice(patch: OSPatchStatus | None, system: str) -> str | None:
 
 
 def os_update_comments(patch: OSPatchStatus | None, system: str) -> list[str]:
-    """Manual-review comment lines for missing OS security updates.
-
-    Release names and versions come from vendor feeds, so each value is kept on its
-    comment line (:func:`one_line`): a line break in a feed must not become a command.
-    """
     advice = os_update_advice(patch, system)
     if patch is None or advice is None:
         return []

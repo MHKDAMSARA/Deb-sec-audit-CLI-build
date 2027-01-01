@@ -1,13 +1,3 @@
-"""Command-line interface for deb-sec-audit (typer + rich).
-
-Runs on Linux, Windows and macOS (cmd, PowerShell, Windows Terminal and POSIX
-terminals). ``scan`` runs the native checks for the host it is on: Linux hardening
-plus distro-aware package CVE scanning (OSV), or the Windows controls (collected with
-PowerShell) plus the Windows CVE scan (Microsoft Security Update Guide), or the macOS
-controls plus the macOS CVE scan (SOFA). ``diff``, SARIF, baselines and remediation
-scripts work the same everywhere.
-"""
-
 from __future__ import annotations
 
 import json
@@ -102,14 +92,12 @@ app = typer.Typer(
     pretty_exceptions_enable=False,
 )
 
-# emoji=False: text such as ":fire:" in a path or a package note is printed as it is.
 out = Console(highlight=False, emoji=False)
 err = Console(stderr=True, highlight=False, emoji=False)
 
 STATUS_STYLE = {PASS: "green", FAIL: "bold red", SKIP: "dim", WAIVED: "cyan"}
 STATUS_ORDER = {FAIL: 0, WAIVED: 1, PASS: 2, SKIP: 3}
 SEVERITY_LABEL = {"CRITICAL": "CRIT", "HIGH": "HIGH", "MEDIUM": "MED", "LOW": "LOW"}
-#: What the progress spinner says while each platform's checks run.
 AUDIT_STATUS = {
     "linux": "Auditing kernel, SSH, firewall, SUID, MAC, patching, mounts, sockets, systemd...",
     "windows": "Auditing Windows firewall, Defender, BitLocker, updates, SMB, RDP, UAC, "
@@ -118,7 +106,6 @@ AUDIT_STATUS = {
     "accounts, sockets...",
 }
 SYSTEM_LABEL = {"linux": "Linux", "windows": "Windows", "darwin": "macOS"}
-#: Risk-table column naming what each CVE source reports against.
 FINDING_LABEL = {"osv": "Package", "msrc": "Component", "apple": "Fixed by update"}
 RISK_STYLE = {
     "CRITICAL": "bold white on red",
@@ -151,13 +138,6 @@ CacheOption = Annotated[
 
 
 def _configure_streams() -> None:
-    """Make output safe wherever the stream is not already UTF-8.
-
-    On Windows, pipes, files and the ``NUL`` device default to a legacy code page
-    (cp1252/cp437) that cannot encode the banner and table characters; ``NUL`` even
-    reports ``isatty()``, so the stream encoding is checked instead. Real consoles
-    already use UTF-8 and are left untouched.
-    """
     for stream in (sys.stdout, sys.stderr):
         encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
         if encoding == "utf8":
@@ -197,7 +177,6 @@ def main(
         ),
     ] = False,
 ) -> None:
-    """deb-sec-audit command group."""
     _configure_streams()
     ctx.obj = {"no_banner": no_banner}
     if ctx.invoked_subcommand is None:
@@ -206,12 +185,7 @@ def main(
         raise typer.Exit()
 
 
-# --------------------------------------------------------------------------------------
-# scan
-# --------------------------------------------------------------------------------------
-
-
-@app.command()
+@app.command(help="Audit hardening, scan installed packages for CVEs and correlate host risk.")
 def scan(
     ctx: typer.Context,
     offline: Annotated[
@@ -276,7 +250,7 @@ def scan(
             "--proc-root",
             help="Alternate /proc tree for sysctl and mount checks.",
             file_okay=False,
-            show_default=False,  # the help names it; a Path prints as \proc on Windows
+            show_default=False,
             rich_help_panel=ADVANCED,
         ),
     ] = DEFAULT_PROC,
@@ -305,7 +279,6 @@ def scan(
         ),
     ] = None,
 ) -> None:
-    """Audit hardening, scan installed packages for CVEs and correlate host risk."""
     policy = _load_policy(policy_file)
     system = current_system()
     os_info = parse_os_release(os_release) if system == "linux" else {}
@@ -348,8 +321,6 @@ def scan(
 
 @dataclass
 class ScanOutcome:
-    """Everything one scan produced, before it is written anywhere."""
-
     host: Platform
     hostname: str
     os_info: dict[str, str]
@@ -363,7 +334,6 @@ class ScanOutcome:
 
 
 def _today() -> date:
-    """Today's date for waiver expiry (a function so tests can pin it)."""
     return date.today()
 
 
@@ -391,7 +361,6 @@ def _run_scan(
     policy: Policy | None,
     console: Console,
 ) -> ScanOutcome:
-    """Hardening audit, CVE scan, policy and correlation for this host."""
     limits = policy.limits if policy else DEFAULT_LIMITS
     with console.status(AUDIT_STATUS[host.system]):
         if host.system == "windows":
@@ -441,7 +410,7 @@ def _run_scan(
                     with LocalOSVCache(cache_db) as cache:
                         cve = scan_packages(packages, host.ecosystems, cache, offline=offline)
                         flag_known_exploited(cve, cache, offline=offline)
-                except Exception as exc:  # degrade gracefully: never abort the audit
+                except Exception as exc:
                     notes.append(f"CVE scan failed: {exc}")
             if cve is not None and cve.uncached:
                 notes.append(
@@ -501,7 +470,6 @@ def _sarif(outcome: ScanOutcome) -> dict[str, Any]:
 
 
 def _report(outcome: ScanOutcome) -> dict[str, Any]:
-    """The ``--json`` report (also what the HTML report is rendered from)."""
     return {
         "tool": "deb-sec-audit",
         "version": __version__,
@@ -528,7 +496,6 @@ def _write_outputs(
     sarif_out: Path | None = None,
     html_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Write the requested files (their notes go into the report); returns the report."""
     notes, host, hardening, cve = outcome.notes, outcome.host, outcome.hardening, outcome.cve
     if save_baseline:
         save_snapshot(_snapshot(outcome), save_baseline)
@@ -580,7 +547,6 @@ def _scan_os_cves(
     console: Console,
     notes: list[str],
 ) -> CVEScanResult | None:
-    """Windows (Microsoft Security Update Guide) or macOS (SOFA) OS CVE scan."""
     verb = "Reading cached" if offline else "Querying"
     if host.system == "windows":
         win_target = windows_host(hardening.os_facts)
@@ -600,7 +566,7 @@ def _scan_os_cves(
                 if host.system == "windows":
                     return scan_windows(win_target, cache, offline=offline)
                 return scan_macos(mac_target, cache, offline=offline)
-        except Exception as exc:  # degrade gracefully: never abort the audit
+        except Exception as exc:
             notes.append(f"CVE scan failed: {exc}")
             return None
 
@@ -608,7 +574,6 @@ def _scan_os_cves(
 def _unsupported_platform(
     host: Platform, hostname: str, *, as_json: bool, sarif_out: Path | None
 ) -> None:
-    """Explain which systems are supported; emit empty JSON/SARIF for automation."""
     detail = pyplatform.platform(terse=True)
     notes = [
         f"Host security checks run on Linux, Windows and macOS; this computer runs "
@@ -692,7 +657,7 @@ def _render_scan(outcome: ScanOutcome) -> None:
 
     checks = Table(title="Hardening controls", show_lines=False)
     checks.add_column("Status", no_wrap=True)
-    checks.add_column("Control", no_wrap=True)  # ids stay whole; text columns wrap instead
+    checks.add_column("Control", no_wrap=True)
     checks.add_column("Sev", no_wrap=True)
     checks.add_column("Expected", overflow="fold")
     checks.add_column("Actual", overflow="fold")
@@ -751,7 +716,7 @@ def _render_scan(outcome: ScanOutcome) -> None:
 
     if correlation.risks:
         source = cve.source if cve is not None else "osv"
-        os_scan = source != "osv"  # one OS build: the version column would repeat it
+        os_scan = source != "osv"
         risks = Table(title="Correlated host risk (top 25)")
         for col in (
             "Risk",
@@ -799,9 +764,9 @@ def _policy_summary(outcome: PolicyOutcome) -> str:
 
 
 def _os_patch_summary(cve: CVEScanResult) -> str:
-    """Panel lines for a Windows/macOS scan: patch level, missing updates, OS CVEs."""
     patch = cve.os_patch
-    assert patch is not None
+    if patch is None:
+        return ""
     latest = patch.latest or "unknown"
     if patch.latest_update:
         latest += f" ({patch.latest_update}" + (
@@ -835,19 +800,13 @@ def _os_patch_summary(cve: CVEScanResult) -> str:
     return "\n".join(lines)
 
 
-# --------------------------------------------------------------------------------------
-# diff
-# --------------------------------------------------------------------------------------
-
-
-@app.command()
+@app.command(help="Compare two snapshots. Exit 1 if drift is detected, 0 if clean.")
 def diff(
     ctx: typer.Context,
     baseline: Annotated[Path, typer.Argument(help="Baseline snapshot JSON.")],
     current: Annotated[Path, typer.Argument(help="Current snapshot JSON.")],
     as_json: Annotated[bool, typer.Option("--json", help="Emit drift report as JSON.")] = False,
 ) -> None:
-    """Compare two snapshots. Exit 1 if drift is detected, 0 if clean."""
     if not as_json:
         _show_banner(ctx)
     try:
@@ -906,18 +865,15 @@ def _render_drift(report: DriftReport) -> None:
         out.print(f"[dim]- {escape(note)}[/]")
 
 
-# --------------------------------------------------------------------------------------
-# cache management
-# --------------------------------------------------------------------------------------
-
-
-@app.command("cache-stats")
+@app.command(
+    "cache-stats",
+    help="Show local advisory cache statistics (OSV packages and Windows/macOS feeds).",
+)
 def cache_stats(
     ctx: typer.Context,
     cache_db: CacheOption = None,
     as_json: Annotated[bool, typer.Option("--json", help="Emit stats as JSON.")] = False,
 ) -> None:
-    """Show local advisory cache statistics (OSV packages and Windows/macOS feeds)."""
     if not as_json:
         _show_banner(ctx)
     path = cache_db or default_cache_path()
@@ -944,9 +900,8 @@ def cache_stats(
     out.print(table)
 
 
-@app.command("clear-cache")
+@app.command("clear-cache", help="Delete all cached OSV entries.")
 def clear_cache(ctx: typer.Context, cache_db: CacheOption = None) -> None:
-    """Delete all cached OSV entries."""
     _show_banner(ctx)
     path = cache_db or default_cache_path()
     if not path.exists():
@@ -957,77 +912,54 @@ def clear_cache(ctx: typer.Context, cache_db: CacheOption = None) -> None:
     out.print(f"Removed {removed} cached entries from {escape(str(path))}")
 
 
-# --------------------------------------------------------------------------------------
-# policy, monitor, schedule
-# --------------------------------------------------------------------------------------
-
-#: An argument that needs no quotes in cmd, PowerShell or a POSIX shell.
 _PLAIN_ARGUMENT = re.compile(r"[\w.:\\/-]+")
-#: What PowerShell still reads inside double quotes: variables, its escape character,
-#: and the curly double quotes, which end the string like a straight one.
 _POWERSHELL_SPECIAL = re.compile("[$`\u201c\u201d\u201e]")
 
 
 def _windows_argument(argument: str) -> str:
-    """``argument`` quoted for cmd and PowerShell (Windows paths cannot contain ")."""
     if _PLAIN_ARGUMENT.fullmatch(argument):
         return argument
-    # Double quotes keep spaces and & as text in both shells. Inside them PowerShell
-    # still reads $, ` and curly double quotes, so each gets PowerShell's escape
-    # character, a backtick; cmd keeps the backtick, so there such a path fails safely.
     return '"' + _POWERSHELL_SPECIAL.sub(lambda m: "`" + m.group(0), argument) + '"'
 
 
 def _command_line(system: str, *argv: str) -> str:
-    """A command to copy and paste, quoted for the shell of ``system``."""
     if system != "windows":
         return shlex.join(argv)
     return " ".join(_windows_argument(a) for a in argv)
 
 
 def _path_argument(path: Path, system: str) -> str:
-    """``path`` for a command on ``system``; a leading - or + would read as an option."""
     text = str(path) if system == "windows" else path.as_posix()
     if text.startswith(("-", "+")):
         text = (".\\" if system == "windows" else "./") + text
     return text
 
 
-#: cmd replaces %NAME% (also %NAME:~0,5% and %NAME:a=b%) with a variable in a pasted
-#: command, even inside double quotes; Task Scheduler does the same in a task's command.
-#: Variable names start with a letter or _, so "10% - 20%" or "50%,20%" are kept as text.
 _CMD_VARIABLE = re.compile(r"%[A-Za-z_][^%\s:]*(?::[^%]*)?%")
-#: A line break or another control character cannot be shown in a command to paste.
 _CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _windows_path_problem(shown: str) -> str | None:
-    """Why ``shown`` cannot go into the printed Windows commands, or None if it can."""
     if _CONTROL_CHARACTER.search(shown):
         return "a line break or another control character cannot be shown in a command"
     if "[" in shown or "]" in shown:
-        # powershell -File reads them as wildcards: "Project [2024]" can run the
-        # installer in "Project 2", and no quoting prevents that.
         return "Windows PowerShell reads [ and ] in a script path as wildcards"
     if _CMD_VARIABLE.search(shown):
         return "cmd reads %NAME% in a pasted command as a variable, even inside quotes"
-    if '"' in shown:  # possible in a Linux or macOS path, never in a Windows one
+    if '"' in shown:
         return 'a command cannot keep a " in a Windows path'
     if shown.endswith("\\") and not _PLAIN_ARGUMENT.fullmatch(shown):
-        # Windows reads \" as a quote that is part of the text, not as the closing one.
         return 'a final \\ in a quoted path would hide the closing "'
     return None
 
 
 def _is_full_path(text: str, system: str) -> bool:
-    """Whether ``text`` is an absolute path on ``system`` (a drive or a UNC share on Windows)."""
     if system == "windows":
         return re.match(r"[A-Za-z]:[\\/]|[\\/]{2}[^\\/]", text) is not None
     return text.startswith("/")
 
 
 def _refuse_path(shown: str, reason: str) -> NoReturn:
-    """Exit 3: ``shown`` cannot be used, because of ``reason`` (a full sentence)."""
     err.print(
         f"[bold red]{escape(f'Cannot use {shown}:')}[/] {escape(reason)}",
         soft_wrap=True,
@@ -1036,12 +968,10 @@ def _refuse_path(shown: str, reason: str) -> NoReturn:
 
 
 def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newline: str) -> None:
-    """Write ``path``; exit 3 if it exists (unless ``force``) or cannot be written."""
-    # A path is escaped with the text after it, because escape() doubles a final "\".
     if os.path.isdir(path):
         err.print(f"[bold red]{escape(f'{path} is a folder, not a file')}[/]", soft_wrap=True)
         raise typer.Exit(EXIT_ERROR)
-    if os.path.lexists(path) and not force:  # lexists: a dangling link counts as a file
+    if os.path.lexists(path) and not force:
         err.print(
             f"[bold red]{escape(f'{path} already exists')}[/] (use --force to replace it)",
             soft_wrap=True,
@@ -1057,14 +987,16 @@ def _write_new_file(path: Path, text: str, *, force: bool, encoding: str, newlin
         raise typer.Exit(EXIT_ERROR) from exc
 
 
-@app.command("init-policy")
+@app.command(
+    "init-policy",
+    help="Write a commented policy template: thresholds, switched-off controls, waivers.",
+)
 def init_policy(
     path: Annotated[
         Path, typer.Argument(help="Where to write the policy template.", dir_okay=False)
     ] = Path("deb-sec-audit.toml"),
     force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
 ) -> None:
-    """Write a commented policy template: thresholds, switched-off controls, waivers."""
     _write_new_file(path, TEMPLATE, force=force, encoding="utf-8", newline="\n")
     system = current_system()
     shown = _path_argument(path, system)
@@ -1079,7 +1011,15 @@ def init_policy(
         )
 
 
-@app.command()
+@app.command(
+    help=(
+        "One scheduled scan: store reports, compare with the baseline, log a summary.\n"
+        "\n"
+        "The first run saves the baseline (the known-good state); every later run is\n"
+        "diffed against it. Run it from cron, a systemd timer, launchd or Task Scheduler\n"
+        "('deb-sec-audit schedule' writes the installer)."
+    )
+)
 def monitor(
     ctx: typer.Context,
     state_dir: Annotated[
@@ -1118,12 +1058,6 @@ def monitor(
     ] = True,
     cache_db: CacheOption = None,
 ) -> None:
-    """One scheduled scan: store reports, compare with the baseline, log a summary.
-
-    The first run saves the baseline (the known-good state); every later run is
-    diffed against it. Run it from cron, a systemd timer, launchd or Task Scheduler
-    ('deb-sec-audit schedule' writes the installer).
-    """
     policy = _load_policy(policy_file)
     system = current_system()
     os_info = parse_os_release(Path("/etc/os-release")) if system == "linux" else {}
@@ -1161,7 +1095,6 @@ def monitor(
         problem = log_to_os(summary, host.system)
         if problem:
             err.print(f"[dim]- {escape(problem)}[/]")
-    # One unwrapped line each: this output ends up in cron mail, journald or task history.
     out.print(escape(summary.message()), soft_wrap=True)
     out.print(f"Reports: {escape(str(state_dir / 'latest.html'))}", soft_wrap=True)
     if fail_on_critical and outcome.correlation.has_critical:
@@ -1170,7 +1103,13 @@ def monitor(
         raise typer.Exit(EXIT_DRIFT)
 
 
-@app.command()
+@app.command(
+    help=(
+        "Write a dry-run-by-default installer that runs 'monitor' every day.\n"
+        "\n"
+        "Linux: systemd timer. macOS: launchd daemon. Windows: Task Scheduler (as SYSTEM)."
+    )
+)
 def schedule(
     at: Annotated[
         str, typer.Option("--time", metavar="HH:MM", help="Daily run time (local, 24-hour).")
@@ -1210,10 +1149,6 @@ def schedule(
         bool, typer.Option("--force", help="Replace an existing installer file.")
     ] = False,
 ) -> None:
-    """Write a dry-run-by-default installer that runs 'monitor' every day.
-
-    Linux: systemd timer. macOS: launchd daemon. Windows: Task Scheduler (as SYSTEM).
-    """
     aliases = {"macos": "darwin", "mac": "darwin", "darwin": "darwin"}
     system = aliases.get((target or "").lower(), (target or current_system()).lower())
     if system not in DEFAULT_STATE_DIR:
@@ -1221,9 +1156,8 @@ def schedule(
         raise typer.Exit(EXIT_ERROR)
     here = target is None or system == current_system()
     if policy_file is not None and here:
-        _load_policy(policy_file)  # refuse to schedule a broken policy
+        _load_policy(policy_file)
     elif policy_file is not None:
-        # The path is one on the other computer, so this one cannot read the file.
         err.print("[dim]- The job checks the policy file when it runs on that computer.[/]")
     if here and system == "windows" and sys.platform in ("cygwin", "msys"):
         err.print(
@@ -1232,12 +1166,8 @@ def schedule(
             soft_wrap=True,
         )
         raise typer.Exit(EXIT_ERROR)
-    # The job must find this exact installation, so use this interpreter when possible.
     program = [sys.executable, "-m", "deb_sec_audit"] if here else ["deb-sec-audit"]
-    # The job does not start in this folder (systemd: /, Task Scheduler: System32), so
-    # it gets full paths: made from this folder, or given that way for another computer.
     directory = state_dir or DEFAULT_STATE_DIR[system]
-    # A path given for another computer is written in that computer's path syntax.
     policy = _path_argument(policy_file, system) if policy_file is not None else None
     if here:
         directory = os.path.abspath(directory)
@@ -1266,10 +1196,7 @@ def schedule(
         err.print(f"[bold red]{escape(str(exc))}[/]")
         raise typer.Exit(EXIT_ERROR) from exc
     path = out_path or Path(name)
-    # An installer may have been reviewed or edited before it runs as root or SYSTEM.
     if system == "windows":
-        # -Apply runs in an elevated PowerShell, which opens in another folder, so the
-        # commands give the full path (an installer for another computer: as given).
         shown = os.path.abspath(path) if here else _path_argument(path, system)
         problem = _windows_path_problem(shown)
         if problem:
@@ -1292,10 +1219,8 @@ def schedule(
                 "Use --out with another path.",
             )
         _write_new_file(path, script, force=force, encoding="utf-8", newline="\n")
-        review = _command_line(system, "bash", shown)  # no root needed
+        review = _command_line(system, "bash", shown)
         install = f"sudo {review} --apply"
-    # One unwrapped line each, printed as plain text, so that the commands can be copied
-    # as they are (escape() would double a final backslash).
     out.print(
         f"Schedule installer written to {path}. It is dry-run by default:",
         markup=False,

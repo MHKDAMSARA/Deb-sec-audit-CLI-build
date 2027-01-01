@@ -1,16 +1,3 @@
-"""Native macOS host audit (macOS 12 Monterey and later, Intel and Apple silicon).
-
-Checks the settings the CIS Apple macOS benchmarks cover, using only built-in,
-read-only tools (``fdesetup``, ``spctl``, ``csrutil``, ``socketfilterfw``,
-``launchctl``, ``sysadminctl``, ``netstat``, ``lsof`` and ``sw_vers``) plus the system
-preference plists. Values set by configuration profiles in ``/Library/Managed
-Preferences`` take precedence. When Remote Login is on, the OpenSSH controls run
-against ``/etc/ssh/sshd_config`` exactly as on Linux.
-
-No root is needed. Under ``sudo``, every user's socket owners and ``sshd -T`` become
-available. Every parser is pure and unit-tested against captured command output.
-"""
-
 from __future__ import annotations
 
 import os
@@ -52,7 +39,6 @@ LOGINWINDOW_DOMAIN = "com.apple.loginwindow"
 ALF_DOMAIN = "com.apple.alf"
 LAUNCHD_DISABLED_DB = "/private/var/db/com.apple.xpc.launchd/disabled.plist"
 SSHD_CONFIG = "etc/ssh/sshd_config"
-#: UDP sockets in the dynamic range are client sockets that churn between scans.
 EPHEMERAL_PORT_START = 49152
 MAX_SCREEN_LOCK_DELAY = DEFAULT_LIMITS.screen_lock_max_delay
 
@@ -63,7 +49,6 @@ def _plist_path(domain: str, managed: bool = False) -> str:
 
 
 def _output(result: CommandResult | None) -> str | None:
-    """stdout and stderr together (several tools report on stderr); ``None`` if missing."""
     if result is None:
         return None
     return "\n".join(part for part in (result.stdout, result.stderr) if part).strip()
@@ -74,17 +59,15 @@ def _first_line(text: str) -> str:
 
 
 def read_plist(path: Path) -> dict[str, Any] | None:
-    """Read an XML or binary plist; ``None`` when missing, unreadable or not a dict."""
     try:
         with path.open("rb") as handle:
             data = plistlib.load(handle)
-    except Exception:  # plistlib raises several unrelated types on malformed input
+    except Exception:
         return None
     return data if isinstance(data, dict) else None
 
 
 def preference(root: Path, domain: str, key: str) -> tuple[Any, str] | None:
-    """``(value, plist path)`` with configuration profiles taking precedence."""
     for managed in (True, False):
         path = _plist_path(domain, managed)
         data = read_plist(root / path.lstrip("/"))
@@ -100,10 +83,6 @@ def _truthy(value: Any) -> bool:
         return value != 0
     return str(value).strip().lower() in {"1", "yes", "true", "on"}
 
-
-# --------------------------------------------------------------------------------------
-# Encryption and platform integrity
-# --------------------------------------------------------------------------------------
 
 FILEVAULT = ControlSpec(
     "mac.filevault",
@@ -179,10 +158,6 @@ def check_sip(runner: CommandRunner) -> CheckResult:
     return SIP.result(FAIL, state, evidence)
 
 
-# --------------------------------------------------------------------------------------
-# Application Firewall
-# --------------------------------------------------------------------------------------
-
 _ALF_PLIST = _plist_path(ALF_DOMAIN)
 FIREWALL = ControlSpec(
     "mac.firewall",
@@ -206,7 +181,6 @@ _FIREWALL_STATES = {0: "off", 1: "on", 2: "on (blocking all incoming connections
 
 
 def parse_firewall_state(text: str) -> int | None:
-    """``socketfilterfw --getglobalstate`` -> 0 (off), 1 (on) or 2 (block all)."""
     match = re.search(r"State\s*=\s*(\d)", text)
     if match:
         return int(match.group(1))
@@ -252,12 +226,7 @@ def check_firewall(runner: CommandRunner, root: Path) -> list[CheckResult]:
     return [firewall, stealth]
 
 
-# --------------------------------------------------------------------------------------
-# Software Update
-# --------------------------------------------------------------------------------------
-
 _SU_PLIST = _plist_path(SOFTWARE_UPDATE_DOMAIN)
-#: (control id, title, keys, severity); every key must be true for the control to pass.
 UPDATE_CONTROLS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
     ("mac.updates.check", "Automatically check for updates", ("AutomaticCheckEnabled",), "MEDIUM"),
     (
@@ -279,7 +248,6 @@ UPDATE_CONTROLS: tuple[tuple[str, str, tuple[str, ...], str], ...] = (
         "MEDIUM",
     ),
 )
-#: macOS behaviour when a key is absent from every plist.
 UPDATE_DEFAULTS: dict[str, bool] = {
     "AutomaticCheckEnabled": True,
     "AutomaticDownload": True,
@@ -331,11 +299,6 @@ def check_software_update(root: Path) -> list[CheckResult]:
     return results
 
 
-# --------------------------------------------------------------------------------------
-# Sharing services
-# --------------------------------------------------------------------------------------
-
-#: (key, label, launchd label, TCP port, severity, how to turn it off)
 SHARING_SERVICES: tuple[tuple[str, str, str, int, str, str], ...] = (
     (
         "remote-login",
@@ -388,11 +351,6 @@ SHARING_SPECS: dict[str, ControlSpec] = {
 
 
 def parse_launchctl_disabled(text: str) -> dict[str, bool]:
-    """``launchctl print-disabled system`` -> ``{label: disabled}``.
-
-    macOS 11+ prints ``=> disabled`` / ``=> enabled``; older releases print
-    ``=> true`` (disabled) / ``=> false``.
-    """
     states: dict[str, bool] = {}
     for match in re.finditer(r'"([^"]+)"\s*=>\s*(\w+)', text):
         value = match.group(2).lower()
@@ -406,7 +364,6 @@ def parse_launchctl_disabled(text: str) -> dict[str, bool]:
 def check_sharing(
     runner: CommandRunner, sockets: Sequence[ListeningSocket] | None
 ) -> tuple[list[CheckResult], bool]:
-    """Sharing services, and whether Remote Login is on (then SSH is audited)."""
     result = runner([LAUNCHCTL, "print-disabled", "system"])
     disabled = parse_launchctl_disabled(result.stdout) if result is not None and result.ok else None
     listening = {s.port for s in sockets or () if s.protocol == "tcp"}
@@ -433,10 +390,6 @@ def check_sharing(
             results.append(spec.skip("launchctl and netstat unavailable"))
     return results, remote_login
 
-
-# --------------------------------------------------------------------------------------
-# Login window and screen lock
-# --------------------------------------------------------------------------------------
 
 _LOGINWINDOW_PLIST = _plist_path(LOGINWINDOW_DOMAIN)
 GUEST = ControlSpec(
@@ -507,7 +460,6 @@ def check_login_window(root: Path) -> list[CheckResult]:
 
 
 def parse_screen_lock(text: str) -> int | None:
-    """``sysadminctl -screenLock status`` -> delay in seconds (0 = immediate), -1 = off."""
     match = re.search(r"screenLock delay is (immediate|(\d+) seconds?)", text, re.IGNORECASE)
     if match:
         return 0 if match.group(1).lower() == "immediate" else int(match.group(2))
@@ -533,17 +485,7 @@ def check_screen_lock(runner: CommandRunner, limits: Limits = DEFAULT_LIMITS) ->
     return spec.result(PASS if delay <= limits.screen_lock_max_delay else FAIL, actual, evidence)
 
 
-# --------------------------------------------------------------------------------------
-# Listening sockets
-# --------------------------------------------------------------------------------------
-
-
 def parse_netstat(text: str) -> list[tuple[str, str, int]]:
-    """``netstat -an -p tcp|udp`` -> ``(protocol, address, port)`` of listening sockets.
-
-    TCP rows count in ``LISTEN`` state, UDP rows when unconnected (``*.*`` remote)
-    and below the dynamic port range. ``*`` becomes ``0.0.0.0`` (IPv4) or ``::``.
-    """
     rows: list[tuple[str, str, int]] = []
     for line in text.splitlines():
         cols = line.split()
@@ -569,7 +511,6 @@ def parse_netstat(text: str) -> list[tuple[str, str, int]]:
 
 
 def parse_lsof(text: str) -> dict[tuple[str, int], str]:
-    """``lsof -F pcfPn`` -> ``{(protocol, port): command}`` (alphabetically first owner)."""
     owners: dict[tuple[str, int], str] = {}
     command: str | None = None
     fields: dict[str, str] = {}
@@ -603,7 +544,6 @@ def parse_lsof(text: str) -> dict[tuple[str, int], str]:
 
 
 def collect_sockets(runner: CommandRunner) -> list[ListeningSocket] | None:
-    """All listening sockets from ``netstat``; owners from ``lsof`` where visible."""
     rows: list[tuple[str, str, int]] = []
     available = False
     for protocol in ("tcp", "udp"):
@@ -622,13 +562,7 @@ def collect_sockets(runner: CommandRunner) -> list[ListeningSocket] | None:
     return sorted(sockets, key=lambda s: (s.protocol, s.port, s.address, s.process or ""))
 
 
-# --------------------------------------------------------------------------------------
-# Orchestration
-# --------------------------------------------------------------------------------------
-
-
 def sw_vers(runner: CommandRunner) -> dict[str, str]:
-    """``sw_vers`` output as ``{"ProductName": ..., "ProductVersion": ..., ...}``."""
     result = runner([SW_VERS])
     values: dict[str, str] = {}
     if result is not None and result.ok:
@@ -640,7 +574,6 @@ def sw_vers(runner: CommandRunner) -> dict[str, str]:
 
 
 def os_description(values: dict[str, str]) -> tuple[str, str]:
-    """``("macOS 15.3.2 (24D81)", "15.3.2")`` from :func:`sw_vers` values."""
     version = values.get("ProductVersion") or platform.mac_ver()[0]
     name = " ".join(
         part
@@ -663,14 +596,12 @@ def run_macos_audit(
     is_root: bool | None = None,
     limits: Limits = DEFAULT_LIMITS,
 ) -> HardeningReport:
-    """Run every macOS control; never raises on missing tools or files."""
     report = HardeningReport()
     versions = sw_vers(runner)
     report.os_name, report.os_version = os_description(versions)
     report.os_facts = {
         "product_version": report.os_version,
         "build": versions.get("BuildVersion", ""),
-        # Rapid Security Response / Background Security Improvement suffix, e.g. "(a)".
         "extra": versions.get("ProductVersionExtra", ""),
     }
     report.checks.append(check_filevault(runner))

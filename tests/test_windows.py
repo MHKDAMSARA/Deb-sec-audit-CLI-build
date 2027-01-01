@@ -1,9 +1,3 @@
-"""Windows controls: evaluated from collected facts (generic, synthetic fixtures).
-
-The fact layout mirrors what ``windows.COLLECTOR_SCRIPT`` prints, including PowerShell's
-habit of unrolling one-element arrays into a bare object.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -39,7 +33,6 @@ Computer role:                                        WORKSTATION
 The command completed successfully.
 """
 
-#: Same layout in another display language: labels differ, line order does not.
 NET_ACCOUNTS_LOCALIZED = """\
 Abmeldung erzwingen nach Ablauf der Anmeldezeit?:     Nie
 Minimales Kennwortalter (Tage):                       0
@@ -108,7 +101,6 @@ _HARDENED: dict[str, Any] = {
         "mode": "Normal",
         "tamper": True,
     },
-    # One product: PowerShell prints a bare object rather than a one-element array.
     "av_products": {"name": "Windows Defender", "state": 397568},
     "bitlocker": {
         "protection": "On",
@@ -211,7 +203,6 @@ _HARDENED: dict[str, Any] = {
 
 
 def windows_facts(**overrides: Any) -> dict[str, Any]:
-    """A fully hardened Windows 11 host; ``overrides`` replace whole facts."""
     facts = copy.deepcopy(_HARDENED)
     facts.update(copy.deepcopy(overrides))
     return facts
@@ -229,11 +220,6 @@ def merged(name: str, **values: Any) -> dict[str, Any]:
     fact = copy.deepcopy(_HARDENED[name])
     fact.update(values)
     return fact
-
-
-# --------------------------------------------------------------------------------------
-# Whole report
-# --------------------------------------------------------------------------------------
 
 
 def test_hardened_host_passes_every_control() -> None:
@@ -267,11 +253,6 @@ def test_errors_become_notes_except_routine_ones() -> None:
     assert any("Not running as Administrator" in n for n in report.notes)
     assert any(n.startswith("Windows fact 'smb' unavailable") for n in report.notes)
     assert not any("'bitlocker'" in n for n in report.notes)
-
-
-# --------------------------------------------------------------------------------------
-# Firewall
-# --------------------------------------------------------------------------------------
 
 
 def test_firewall_profile_off_or_allowing_inbound_fails() -> None:
@@ -314,11 +295,6 @@ def test_firewall_registry_fallback_prefers_group_policy() -> None:
     assert check(report, "win.firewall.public").status == SKIP
 
 
-# --------------------------------------------------------------------------------------
-# Antivirus
-# --------------------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("state", "enabled", "current"),
     [
@@ -345,7 +321,7 @@ def test_third_party_antivirus_counts_and_defender_tamper_is_not_applicable() ->
         defender=merged("defender", realtime=False, mode="Passive Mode"),
         av_products=[
             {"name": "Windows Defender", "state": 393472},
-            {"name": "Example Antivirus", "state": 266256},  # on, definitions out of date
+            {"name": "Example Antivirus", "state": 266256},
         ],
     )
     realtime = check(report, "win.antivirus.realtime")
@@ -376,11 +352,6 @@ def test_antivirus_unknown_skips() -> None:
     report = evaluate(defender=None, av_products=None)
     assert check(report, "win.antivirus.realtime").status == SKIP
     assert check(report, "win.antivirus.signatures").status == SKIP
-
-
-# --------------------------------------------------------------------------------------
-# BitLocker, Secure Boot, memory integrity
-# --------------------------------------------------------------------------------------
 
 
 def test_bitlocker_from_cmdlet_when_elevated() -> None:
@@ -430,11 +401,6 @@ def test_memory_integrity() -> None:
     assert check(evaluate(device_guard=None), "win.memory-integrity").status == SKIP
 
 
-# --------------------------------------------------------------------------------------
-# Windows Update
-# --------------------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("values", "reason"),
     [
@@ -471,11 +437,6 @@ def test_recent_update_within_45_days(installed: str, status: str) -> None:
 def test_recent_update_unknown_skips() -> None:
     result = check(evaluate(updates=merged("updates", latest_hotfix=None)), "win.updates.recent")
     assert result.status == SKIP
-
-
-# --------------------------------------------------------------------------------------
-# SMBv1, RDP, UAC, LSA, WDigest
-# --------------------------------------------------------------------------------------
 
 
 def test_smb1() -> None:
@@ -548,16 +509,11 @@ def test_unset_security_values_use_windows_defaults() -> None:
     assert check(report, "win.credentials.wdigest").status == PASS
 
 
-# --------------------------------------------------------------------------------------
-# Accounts and password policy
-# --------------------------------------------------------------------------------------
-
-
 def test_enabled_guest_and_administrator_fail() -> None:
-    accounts = {"rid": 501, "name": "Guest", "disabled": False}  # unrolled single object
+    accounts = {"rid": 501, "name": "Guest", "disabled": False}
     report = evaluate(accounts=accounts)
     assert check(report, "win.accounts.guest").status == FAIL
-    assert check(report, "win.accounts.administrator").status == SKIP  # not reported
+    assert check(report, "win.accounts.administrator").status == SKIP
 
 
 def test_domain_controller_skips_local_accounts() -> None:
@@ -570,7 +526,7 @@ def test_parse_net_accounts_english_and_localized() -> None:
     assert win.parse_net_accounts(NET_ACCOUNTS) == {"min_length": 14, "lockout_threshold": 5}
     assert win.parse_net_accounts(NET_ACCOUNTS_LOCALIZED) == {
         "min_length": 8,
-        "lockout_threshold": 0,  # "Nie" = never
+        "lockout_threshold": 0,
     }
     assert win.parse_net_accounts("") == {"min_length": None, "lockout_threshold": None}
 
@@ -593,11 +549,6 @@ def test_password_policy_findings() -> None:
     assert check(evaluate(net_accounts=None), "win.password.min-length").status == SKIP
 
 
-# --------------------------------------------------------------------------------------
-# Sockets
-# --------------------------------------------------------------------------------------
-
-
 def test_sockets_are_labelled_filtered_and_sorted() -> None:
     sockets = evaluate().sockets
     keys = [s.key for s in sockets]
@@ -608,7 +559,7 @@ def test_sockets_are_labelled_filtered_and_sorted() -> None:
         "tcp/127.0.0.1:8080",
         "udp/192.0.2.10:137",
         "udp/0.0.0.0:5353",
-    ]  # UDP 51234 (dynamic range) dropped, IPv6 scope stripped
+    ]
     assert sockets[0].process == "svchost (RpcEptMapper,RpcSs)"
     assert sockets[3].process == "devserver" and not sockets[3].is_exposed
     many = win.parse_sockets(
@@ -630,17 +581,12 @@ def test_socket_collection_failure_is_noted() -> None:
     assert any("listening sockets not collected" in n for n in report.notes)
 
 
-# --------------------------------------------------------------------------------------
-# Collection
-# --------------------------------------------------------------------------------------
-
-
 def test_collector_script_is_safe_for_the_command_line() -> None:
     assert '"' not in win.COLLECTOR_SCRIPT
     compact = win.compact_script(win.COLLECTOR_SCRIPT)
-    assert len(compact) < 12000  # far below the 32767-character Windows command-line limit
+    assert len(compact) < 12000
     assert not any(line.startswith(("#", " ")) for line in compact.splitlines())
-    assert "Set-" not in compact and "Remove-" not in compact  # read-only
+    assert "Set-" not in compact and "Remove-" not in compact
 
 
 def test_collect_facts_uses_plain_command_and_parses_last_json_line() -> None:
@@ -680,11 +626,6 @@ def test_live_collection_on_this_windows_host() -> None:
     evaluated = [c for c in report.checks if c.status != SKIP]
     assert len(evaluated) >= 15, [c.evidence for c in report.checks if c.status == SKIP]
     assert report.sockets_available
-
-
-# --------------------------------------------------------------------------------------
-# PowerShell remediation
-# --------------------------------------------------------------------------------------
 
 
 def failing_report() -> HardeningReport:
@@ -750,7 +691,7 @@ def test_powershell_script_fixes_and_lists_manual_items() -> None:
     ):
         assert f"[{control_id}]" in manual
     assert "[win.firewall.public]" not in manual
-    assert script == generate_powershell_script(failing_report().checks)  # deterministic
+    assert script == generate_powershell_script(failing_report().checks)
 
 
 def test_powershell_script_for_a_clean_host() -> None:
@@ -817,7 +758,7 @@ def test_powershell_script_parses_and_dry_runs(tmp_path: Path) -> None:
     assert "dry-run: back up HKEY_LOCAL_MACHINE" in dry.stdout
     assert "manual: [win.bitlocker.system]" in dry.stdout
     assert "done (dry-run)" in dry.stdout
-    if sys.platform != "win32":  # never -Apply on Windows: CI runners are elevated
+    if sys.platform != "win32":
         refused = subprocess.run(
             [_POWERSHELL, "-NoProfile", "-NonInteractive", "-File", str(script), "-Apply"],
             capture_output=True,

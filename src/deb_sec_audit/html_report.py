@@ -1,12 +1,3 @@
-"""Self-contained HTML report (``scan --html-out``) for people who do not use a terminal.
-
-The page is rendered from the same dictionary as ``--json``, so the two always agree.
-It is one file with inline CSS: no JavaScript, fonts or images from the internet, so
-it opens offline, in an email attachment or printed to PDF. Every value from the
-scanned machine or an advisory feed is HTML-escaped, and only ``http(s)`` links are
-rendered.
-"""
-
 from __future__ import annotations
 
 from collections import Counter
@@ -125,7 +116,7 @@ def _cards(report: dict[str, Any]) -> str:
         patch = cve.get("os_patch")
         if patch:
             missing = len(patch.get("missing_updates") or [])
-            if not patch.get("determined", True):  # reports older than 0.6.0 lack the key
+            if not patch.get("determined", True):
                 state, css = "not determined", "warn"
             elif patch.get("up_to_date"):
                 state, css = "up to date", "good"
@@ -384,7 +375,6 @@ def _sockets(report: dict[str, Any]) -> str:
 
 
 def render_html(report: dict[str, Any]) -> str:
-    """The HTML report for one ``--json`` report dictionary (deterministic)."""
     host = report.get("host") or {}
     hostname = host.get("hostname") or "this computer"
     notes = [

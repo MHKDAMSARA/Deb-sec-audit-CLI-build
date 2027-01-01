@@ -1,17 +1,3 @@
-"""Scheduled monitoring: report history, drift against a baseline, and an OS log line.
-
-``deb-sec-audit monitor --state-dir DIR`` runs one scan and keeps its state in ``DIR``::
-
-    baseline.json                 the known-good snapshot (first run; replace to re-baseline)
-    latest.json / .html / .sarif  the newest report
-    reports/<UTC time>.json       every run: report, HTML, SARIF and (after the first) drift
-    history.jsonl                 one summary line per run (easy to chart or ship to a SIEM)
-
-Each run also writes one line to the operating system's log: syslog through ``logger``
-on Linux and macOS, the Application event log through ``eventcreate`` on Windows
-(source ``deb-sec-audit``, event 100 when all is well, 101 for drift or critical risk).
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,8 +22,6 @@ EVENT_OK, EVENT_ALERT = 100, 101
 
 @dataclass
 class RunSummary:
-    """One line of ``history.jsonl``."""
-
     time: str
     score: float | None
     failed: int
@@ -72,12 +56,10 @@ class RunSummary:
         return asdict(self)
 
 
-#: The files of one run in ``reports/``, named after its time stamp (see :func:`_stamp`).
 _RUN_FILE = re.compile(r"(\d{8}T\d{6}Z)\.(?:json|html|sarif|drift\.json)")
 
 
 def _stamp(generated_at: str) -> str:
-    """``2026-12-02T03:00:05+00:00`` -> ``20261202T030005Z`` (file names sort by time)."""
     moment = datetime.fromisoformat(generated_at)
     return moment.strftime("%Y%m%dT%H%M%SZ")
 
@@ -108,13 +90,10 @@ def record_run(
     *,
     keep: int = DEFAULT_KEEP,
 ) -> RunSummary:
-    """Store one run's files, compare it with the baseline and rotate old runs."""
     if not state_dir.exists():
-        # Reports list this computer's weaknesses: owner and group only (POSIX).
         state_dir.mkdir(parents=True, mode=0o750)
     reports = state_dir / "reports"
     if _is_link(reports):
-        # Old runs are deleted from here: a link could point that at other files.
         raise OSError(f"{reports} is a link or junction; delete it and run again")
     reports.mkdir(parents=True, exist_ok=True, mode=0o750)
     stamp = _stamp(report["generated_at"])
@@ -131,8 +110,6 @@ def record_run(
         save_snapshot(snapshot, baseline_path)
         summary.baseline_created = True
     else:
-        # A damaged baseline is an error (raised as SnapshotError), never replaced
-        # silently: that would hide drift.
         drift = diff_snapshots(load_snapshot(baseline_path), snapshot)
         (reports / f"{stamp}.drift.json").write_text(
             json.dumps(drift.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -155,7 +132,6 @@ def record_run(
 
 
 def _is_link(path: Path) -> bool:
-    """A symbolic link, or a Windows junction or other reparse point."""
     try:
         info = os.lstat(path)
     except OSError:
@@ -165,11 +141,6 @@ def _is_link(path: Path) -> bool:
 
 
 def rotate(reports: Path, keep: int) -> list[str]:
-    """Delete the files of all but the newest ``keep`` runs; returns the removed stamps.
-
-    Only files that :func:`record_run` writes are touched (``<stamp>.json`` and the
-    like), never links, so nothing else in the folder can be deleted by mistake.
-    """
     runs: dict[str, list[Path]] = {}
     for path in reports.iterdir():
         match = _RUN_FILE.fullmatch(path.name)
@@ -184,7 +155,6 @@ def rotate(reports: Path, keep: int) -> list[str]:
 
 
 def log_to_os(summary: RunSummary, system: str, runner: CommandRunner = run_command) -> str | None:
-    """Write the summary to syslog or the Windows event log; returns a note on failure."""
     message = summary.message()
     if system == "windows":
         args = [

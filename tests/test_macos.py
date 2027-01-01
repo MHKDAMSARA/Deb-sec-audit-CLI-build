@@ -1,5 +1,3 @@
-"""macOS controls against captured command output and generated plists (generic data)."""
-
 from __future__ import annotations
 
 import os
@@ -34,7 +32,6 @@ login item associations = {
 }
 """
 
-#: macOS 10.15 and earlier: "true" means disabled.
 LAUNCHCTL_LEGACY = """\
 disabled services = {
 \t"com.openssh.sshd" => false
@@ -116,7 +113,6 @@ def stderr(text: str) -> CommandResult:
 
 
 def responses(**overrides: CommandResult | None) -> dict[tuple[str, ...], CommandResult | None]:
-    """Command output of a hardened Mac; keyword overrides use short names."""
     base: dict[str, tuple[tuple[str, ...], CommandResult | None]] = {
         "sw_vers": ((macos.SW_VERS,), ok(SW_VERS)),
         "fdesetup": ((macos.FDESETUP, "status"), ok("FileVault is On.\n")),
@@ -179,11 +175,6 @@ def check(report: HardeningReport, control_id: str) -> CheckResult:
     return next(c for c in report.checks if c.control_id == control_id)
 
 
-# --------------------------------------------------------------------------------------
-# Whole report
-# --------------------------------------------------------------------------------------
-
-
 def test_hardened_mac_passes_every_control(tmp_path: Path) -> None:
     report = audit(hardened_root(tmp_path))
     assert {c.control_id for c in report.checks} == EXPECTED_CONTROLS
@@ -199,16 +190,10 @@ def test_missing_tools_skip_and_never_raise(tmp_path: Path) -> None:
     statuses = {c.control_id: c.status for c in report.checks}
     assert statuses["mac.filevault"] == SKIP
     assert statuses["mac.sharing.remote-login"] == SKIP
-    # Absent plists mean macOS defaults: everything on except automatic macOS installs.
     assert statuses["mac.updates.check"] == PASS
     assert statuses["mac.updates.macos"] == FAIL
     assert any("netstat unavailable" in n for n in report.notes)
     assert any("Not running as root" in n for n in report.notes)
-
-
-# --------------------------------------------------------------------------------------
-# FileVault, Gatekeeper, SIP
-# --------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -240,11 +225,6 @@ def test_gatekeeper_and_sip(tmp_path: Path) -> None:
         ),
     )
     assert check(custom, "mac.sip").actual == "custom configuration (partly disabled)"
-
-
-# --------------------------------------------------------------------------------------
-# Firewall
-# --------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -288,11 +268,6 @@ def test_firewall_off_and_plist_fallback(tmp_path: Path) -> None:
     assert check(fallback, "mac.firewall.stealth").status == FAIL
 
 
-# --------------------------------------------------------------------------------------
-# Software Update
-# --------------------------------------------------------------------------------------
-
-
 def test_software_update_defaults_when_unset(tmp_path: Path) -> None:
     report = audit(tmp_path)
     assert check(report, "mac.updates.check").actual == "AutomaticCheckEnabled=1 (default)"
@@ -310,11 +285,6 @@ def test_configuration_profile_overrides_local_preferences(tmp_path: Path) -> No
     assert result.status == FAIL
     assert result.actual == "CriticalUpdateInstall=0, ConfigDataInstall=1"
     assert result.location == "/" + managed
-
-
-# --------------------------------------------------------------------------------------
-# Sharing, SSH
-# --------------------------------------------------------------------------------------
 
 
 def test_parse_launchctl_disabled_both_formats() -> None:
@@ -347,7 +317,7 @@ def test_remote_login_detected_from_port_without_launchctl(tmp_path: Path) -> No
     )
     assert check(report, "mac.sharing.remote-login").evidence == "TCP port 22 listening"
     assert check(report, "mac.sharing.file-sharing").evidence == "TCP port 445 not listening"
-    assert any(c.control_id.startswith("ssh.") for c in report.checks)  # sshd_config absent: SKIP
+    assert any(c.control_id.startswith("ssh.") for c in report.checks)
 
 
 def test_remote_login_off_means_no_ssh_controls(tmp_path: Path) -> None:
@@ -355,11 +325,6 @@ def test_remote_login_off_means_no_ssh_controls(tmp_path: Path) -> None:
     assert not any(c.control_id.startswith("ssh.") for c in report.checks)
     assert check(report, "mac.sharing.remote-login").actual == "off"
     assert check(report, "mac.sharing.file-sharing").actual == "off (default)"
-
-
-# --------------------------------------------------------------------------------------
-# Login window and screen lock
-# --------------------------------------------------------------------------------------
 
 
 def test_guest_and_automatic_login(tmp_path: Path) -> None:
@@ -409,11 +374,6 @@ def test_screen_lock_findings(tmp_path: Path) -> None:
     assert check(unknown, "mac.screenlock").status == SKIP
 
 
-# --------------------------------------------------------------------------------------
-# Sockets
-# --------------------------------------------------------------------------------------
-
-
 def test_parse_netstat() -> None:
     assert macos.parse_netstat(NETSTAT_TCP + SSH_LISTENER) == [
         ("tcp", "::", 5000),
@@ -427,7 +387,7 @@ def test_parse_netstat() -> None:
         ("udp", "0.0.0.0", 5353),
         ("udp", "::", 5353),
         ("udp", "192.0.2.20", 123),
-    ]  # connected and dynamic-range UDP sockets are dropped
+    ]
 
 
 def test_parse_lsof_field_output() -> None:
@@ -457,11 +417,6 @@ def test_live_audit_on_this_mac() -> None:
     assert report.os_name.startswith("macOS")
     evaluated = [c for c in report.checks if c.status != SKIP]
     assert len(evaluated) >= 12, [(c.control_id, c.evidence) for c in report.checks]
-
-
-# --------------------------------------------------------------------------------------
-# Remediation (bash 3.2 compatible)
-# --------------------------------------------------------------------------------------
 
 
 def failing_mac(root: Path) -> HardeningReport:
@@ -506,7 +461,7 @@ def test_macos_script_fixes_safe_settings_and_lists_the_rest(tmp_path: Path) -> 
         "PermitRootLogin no",
     ):
         assert expected in script, expected
-    assert "systemctl" not in script and "sed -i" not in script  # no GNU/systemd-isms
+    assert "systemctl" not in script and "sed -i" not in script
     manual = script.split("# Manual review required", 1)[1]
     for control_id in ("mac.filevault", "mac.sip", "mac.screenlock", "mac.sharing.remote-login"):
         assert f"[{control_id}]" in manual
@@ -530,13 +485,13 @@ def test_profile_managed_settings_are_left_to_the_profile(tmp_path: Path) -> Non
 
 
 def _bash() -> str | None:
-    if sys.platform == "win32":  # avoid the WSL launcher in System32
+    if sys.platform == "win32":
         git_bash = Path(
             os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Git", "bin", "bash.exe"
         )
         return str(git_bash) if git_bash.exists() else None
     if sys.platform == "darwin":
-        return "/bin/bash"  # bash 3.2, as shipped with macOS
+        return "/bin/bash"
     return shutil.which("bash")
 
 

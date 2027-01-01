@@ -1,9 +1,3 @@
-"""Platform/distribution detection and OSV ecosystem mapping.
-
-Every ecosystem string asserted here was verified against the live OSV API
-(an unknown ecosystem makes OSV reject the whole query batch with HTTP 400).
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -112,7 +106,7 @@ def test_current_system(raw: str, expected: str) -> None:
 def test_windows_and_macos_are_supported_without_osv_data(
     system: str, family: str, distro: str
 ) -> None:
-    host = detect_platform({"ID": "ubuntu", "VERSION_ID": "24.04"}, system)  # ignored off Linux
+    host = detect_platform({"ID": "ubuntu", "VERSION_ID": "24.04"}, system)
     assert host.supported
     assert (host.family, host.distro_id) == (family, distro)
     assert host.package_manager == "none"
@@ -137,6 +131,5 @@ def test_ecosystem_strings_never_use_unverified_spellings() -> None:
         )
         for eco in detect_ecosystems(os_release)
     }
-    # OSV rejects these spellings with HTTP 400 or returns no data for them.
     assert not {"CBL-Mariner:2.0", "Mariner:2", "Azure Linux:3.0"} & produced
     assert not any(eco.startswith("SUSE:SUSE ") for eco in produced)

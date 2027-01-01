@@ -1,10 +1,3 @@
-"""Baseline snapshots and configuration drift detection.
-
-Snapshots are canonical JSON (sorted keys, sorted collections, 2-space indent),
-so two scans of an unchanged host produce byte-identical ``controls``,
-``listening`` and ``vulnerabilities`` sections.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,7 +15,7 @@ SCHEMA_VERSION = 1
 
 
 class SnapshotError(ValueError):
-    """Raised when a snapshot file is missing, unreadable or malformed."""
+    pass
 
 
 def build_snapshot(
@@ -47,7 +40,6 @@ def build_snapshot(
     if cve is not None:
         names = Counter(f.package for f in cve.findings)
         for finding in cve.findings:
-            # Several installed versions of one name (e.g. RPM kernels) get versioned keys.
             label = (
                 finding.package
                 if names[finding.package] == 1
@@ -102,11 +94,6 @@ def load_snapshot(path: Path) -> dict[str, Any]:
         if not isinstance(data.get(section), dict):
             raise SnapshotError(f"{path}: missing or invalid '{section}' section")
     return data
-
-
-# --------------------------------------------------------------------------------------
-# Diff
-# --------------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -176,7 +163,6 @@ class DriftReport:
 
 
 def diff_snapshots(baseline: dict[str, Any], current: dict[str, Any]) -> DriftReport:
-    """Compare two snapshots; metadata (timestamps, hostname) is ignored."""
     report = DriftReport(score_before=baseline.get("score"), score_after=current.get("score"))
 
     before_c: dict[str, Any] = baseline["controls"]
@@ -185,7 +171,6 @@ def diff_snapshots(baseline: dict[str, Any], current: dict[str, Any]) -> DriftRe
         b, a = before_c.get(cid), after_c.get(cid)
         b_status, a_status = (b or {}).get("status"), (a or {}).get("status")
         b_val, a_val = (b or {}).get("actual"), (a or {}).get("actual")
-        # A control that is skipped on one side (e.g. tool unavailable) is not drift.
         if b is not None and a is not None and "SKIP" in (b_status, a_status):
             continue
         if b_status != a_status or b_val != a_val:

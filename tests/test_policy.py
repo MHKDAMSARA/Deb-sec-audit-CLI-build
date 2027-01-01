@@ -1,5 +1,3 @@
-"""Policy files: validation, thresholds, switched-off controls and waivers."""
-
 from __future__ import annotations
 
 from datetime import date
@@ -77,11 +75,6 @@ def report_with(*checks: CheckResult) -> HardeningReport:
     return HardeningReport(checks=list(checks))
 
 
-# --------------------------------------------------------------------------------------
-# Loading and validation
-# --------------------------------------------------------------------------------------
-
-
 def test_policy_loads_limits_disabled_and_waivers() -> None:
     policy = parse_policy(POLICY, path="org.toml")
     assert policy.limits == Limits(password_min_length=12, lockout_threshold_max=10)
@@ -92,7 +85,7 @@ def test_policy_loads_limits_disabled_and_waivers() -> None:
         "win.rdp.nla",
         "mac.filevault",
     ]
-    assert policy.waivers[2].expires == date(2026, 11, 30)  # quoted dates work too
+    assert policy.waivers[2].expires == date(2026, 11, 30)
     assert policy.waivers[0].owner == "it-team"
     assert len(policy.sha256) == 64 and policy.path == "org.toml"
 
@@ -132,15 +125,10 @@ def test_invalid_policies_are_rejected_with_a_clear_message(text: str, message: 
 
 def test_policy_files_saved_with_a_bom_load(tmp_path: Path) -> None:
     path = tmp_path / "policy.toml"
-    path.write_bytes(b"\xef\xbb\xbf[limits]\r\npassword_min_length = 12\r\n")  # PowerShell 5.1
+    path.write_bytes(b"\xef\xbb\xbf[limits]\r\npassword_min_length = 12\r\n")
     assert load_policy(path).limits.password_min_length == 12
     with pytest.raises(PolicyError, match="cannot read"):
         load_policy(tmp_path / "missing.toml")
-
-
-# --------------------------------------------------------------------------------------
-# Applying
-# --------------------------------------------------------------------------------------
 
 
 def test_disabled_controls_skip_and_waivers_mark_failures() -> None:
@@ -158,7 +146,7 @@ def test_disabled_controls_skip_and_waivers_mark_failures() -> None:
         "win.accounts.guest": SKIP,
         "win.accounts.administrator": SKIP,
         "win.bitlocker.system": WAIVED,
-        "win.rdp.nla": FAIL,  # waiver expired: the finding counts again
+        "win.rdp.nla": FAIL,
         "win.uac.enabled": PASS,
     }
     bitlocker = next(c for c in report.checks if c.control_id == "win.bitlocker.system")
@@ -170,7 +158,6 @@ def test_disabled_controls_skip_and_waivers_mark_failures() -> None:
     notes = outcome.notes()
     assert any("win.rdp.nla expired on 2026-11-30" in n for n in notes)
     assert any("matched nothing" in n and "mac.filevault" in n for n in notes)
-    # Waived and skipped controls are left out of the score: 1 pass, 1 fail.
     assert compute_score(report.checks) == 50.0
     assert report.waived == 1 and report.to_dict()["waived"] == 1
 
@@ -181,7 +168,7 @@ def test_waived_cves_leave_the_risk_ranking_until_they_expire() -> None:
         Vulnerability("CVE-2026-0001", "CRITICAL", ("CVE-2026-0001",), exploited=True),
         Vulnerability("CVE-2026-0002", "HIGH", ("CVE-2026-0002",)),
     )
-    only = (Vulnerability("DSA-1", "HIGH", ("CVE-2026-0001",)),)  # matched through its CVE
+    only = (Vulnerability("DSA-1", "HIGH", ("CVE-2026-0001",)),)
     cve = CVEScanResult(
         ecosystem="Debian:12",
         findings=[
@@ -190,12 +177,12 @@ def test_waived_cves_leave_the_risk_ranking_until_they_expire() -> None:
         ],
     )
     outcome = apply_policy(policy, HardeningReport(), cve, today=TODAY)
-    assert [f.package for f in cve.findings] == ["openssl"]  # zlib's only advisory waived
+    assert [f.package for f in cve.findings] == ["openssl"]
     assert [v.id for v in cve.findings[0].vulnerabilities] == ["CVE-2026-0002"]
     assert {w["id"] for w in outcome.waived_advisories} == {"CVE-2026-0001", "DSA-1"}
-    assert [w["id"] for w in outcome.expiring_soon] == ["CVE-2026-0001", "DSA-1"]  # 9 days
+    assert [w["id"] for w in outcome.expiring_soon] == ["CVE-2026-0001", "DSA-1"]
     risks = correlate(cve.findings, [], None)
-    assert [r.effective_risk for r in risks.risks] == ["HIGH"]  # the exploited one is waived
+    assert [r.effective_risk for r in risks.risks] == ["HIGH"]
 
     later = CVEScanResult(
         ecosystem="Debian:12",
@@ -207,8 +194,7 @@ def test_waived_cves_leave_the_risk_ranking_until_they_expire() -> None:
 
 
 def test_waiving_one_cve_keeps_the_other_cves_of_a_notice() -> None:
-    # Found on WSL Ubuntu 26.04: waiving one CVE hid a USN that lists nine.
-    policy = parse_policy(POLICY)  # waives CVE-2026-0001 (expires 2026-12-10)
+    policy = parse_policy(POLICY)
     usn = Vulnerability("USN-9001-1", "MEDIUM", ("CVE-2026-0001", "CVE-2026-0003", "CVE-2026-0004"))
     cve = CVEScanResult(
         ecosystem="Ubuntu:24.04:LTS",
@@ -227,7 +213,7 @@ def test_waiving_one_cve_keeps_the_other_cves_of_a_notice() -> None:
         findings=[PackageFinding("binutils", "2.45", "binutils", "2.45", (usn,))],
     )
     expired = apply_policy(policy, HardeningReport(), later, today=date(2026, 12, 11))
-    assert later.findings[0].vulnerabilities == (usn,)  # expired: all three count again
+    assert later.findings[0].vulnerabilities == (usn,)
     assert [(e["id"], e["advisory"]) for e in expired.expired] == [("CVE-2026-0001", "USN-9001-1")]
 
 
@@ -238,11 +224,6 @@ def test_policy_outcome_serialises() -> None:
     assert out["path"] == "org.toml" and out["limits"]["password_min_length"] == 12
     assert out["waived_controls"][0]["expires"] == "2027-03-31"
     assert out["waivers"][0]["owner"] == "it-team"
-
-
-# --------------------------------------------------------------------------------------
-# Thresholds reach the controls and the fix scripts
-# --------------------------------------------------------------------------------------
 
 
 def test_windows_limits_change_expectations_and_results() -> None:
@@ -280,7 +261,7 @@ def test_windows_limits_change_expectations_and_results() -> None:
     assert get(custom, "win.lockout.threshold").status == PASS
     assert get(default, "win.antivirus.signatures").status == FAIL
     assert get(custom, "win.antivirus.signatures").status == PASS
-    recent = get(custom, "win.updates.recent")  # hotfix 11 days old, limit 5
+    recent = get(custom, "win.updates.recent")
     assert (recent.status, recent.expected) == (FAIL, "<= 5 days ago")
 
 
@@ -310,7 +291,7 @@ def test_macos_and_ssh_limits(tmp_path: Path) -> None:
         PASS,
         "<= 6",
     )
-    assert ok("x").ok  # conftest helper import stays used
+    assert ok("x").ok
 
 
 def test_fix_scripts_use_policy_thresholds_and_skip_waived() -> None:
@@ -323,7 +304,7 @@ def test_fix_scripts_use_policy_thresholds_and_skip_waived() -> None:
     script = generate_powershell_script(checks, None, limits)
     assert "net accounts /minpwlen:12" in script
     assert "/lockoutthreshold:3" in script
-    assert "Disable-LocalUser" not in script  # waived: never changed
+    assert "Disable-LocalUser" not in script
 
     ssh = [
         CheckResult("ssh.MaxAuthTries", "ssh", "sshd MaxAuthTries", "<= 3", "6", FAIL),
@@ -341,4 +322,4 @@ def test_waived_controls_are_suppressed_in_sarif() -> None:
     suppression = results["win.bitlocker.system"]["suppressions"][0]
     assert suppression["kind"] == "external" and suppression["status"] == "accepted"
     assert "waived until 2027-03-31" in suppression["justification"]
-    assert "suppressions" not in results["win.rdp.nla"]  # expired waiver: a normal result
+    assert "suppressions" not in results["win.rdp.nla"]

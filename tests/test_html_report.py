@@ -1,5 +1,3 @@
-"""The self-contained HTML report: content, escaping and determinism."""
-
 from __future__ import annotations
 
 import re
@@ -149,8 +147,6 @@ def report(**overrides: Any) -> dict[str, Any]:
 
 
 class _Checker(HTMLParser):
-    """Collects tags, links and script elements to prove the page is inert."""
-
     def __init__(self) -> None:
         super().__init__()
         self.tags: list[str] = []
@@ -203,13 +199,13 @@ def test_untrusted_text_is_escaped_and_only_http_links_render() -> None:
     assert "script" not in checker.tags
     assert EVIL not in page and "&lt;script&gt;" in page
     assert all(h.startswith(("https://", "http://")) for h in checker.hrefs)
-    assert "javascript:" not in page  # the bad advisory URL is shown as plain text only
+    assert "javascript:" not in page
 
 
 def test_report_is_self_contained_and_deterministic() -> None:
     page = render_html(report())
     assert page == render_html(report())
-    assert not re.search(r"<(script|link|img|iframe)\b", page)  # nothing loaded from elsewhere
+    assert not re.search(r"<(script|link|img|iframe)\b", page)
     assert "@media print" in page and "prefers-color-scheme" in page
 
 
@@ -234,4 +230,4 @@ def test_linux_and_clean_reports() -> None:
     assert "No open vulnerabilities found." in page
     assert "Nothing critical or high to fix." in page
     assert "Vulnerable packages" in page and "Operating system updates" not in page
-    assert render_html(report(cve=None, correlation={}, policy=None))  # --skip-cve
+    assert render_html(report(cve=None, correlation={}, policy=None))

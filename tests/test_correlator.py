@@ -157,9 +157,6 @@ def test_results_sorted_by_risk() -> None:
     assert result.counts() == {"LOW": 1, "MEDIUM": 0, "HIGH": 1, "CRITICAL": 1}
 
 
-# ---------------------------------------------------------------- v0.2: R_eff formula
-
-
 def test_weight_tables_match_specification() -> None:
     assert W_NET == {"public": 1.30, "none": 1.00, "loopback": 0.50}
     assert W_SAND == {
@@ -183,12 +180,12 @@ def test_kernel_weight_scaling(ratio: float | None, expected: float) -> None:
 @pytest.mark.parametrize(
     ("factors", "expected"),
     [
-        ((5.5, 1.30, 1.25, 0.85), 7.6),  # 7.596875
-        ((5.5, 1.30, 1.00, 1.00), 7.2),  # exactly 7.15 -> half-up, no float drift
-        ((9.5, 0.50, 0.70, 1.15), 3.8),  # 3.82375
-        ((9.5, 1.30, 1.25, 1.15), 10.0),  # 17.753... capped
+        ((5.5, 1.30, 1.25, 0.85), 7.6),
+        ((5.5, 1.30, 1.00, 1.00), 7.2),
+        ((9.5, 0.50, 0.70, 1.15), 3.8),
+        ((9.5, 1.30, 1.25, 1.15), 10.0),
         ((8.0, 1.00, 1.00, 1.00), 8.0),
-        ((2.0, 0.50, 0.70, 0.85), 0.6),  # exactly 0.595 -> half-up
+        ((2.0, 0.50, 0.70, 0.85), 0.6),
     ],
 )
 def test_risk_score_formula(factors: tuple[float, float, float, float], expected: float) -> None:
@@ -205,7 +202,7 @@ def test_reff_public_unsandboxed_daemon_is_capped() -> None:
     risk = result.risks[0]
     assert (risk.base_score, risk.w_net, risk.w_sand, risk.w_kern) == (5.5, 1.30, 1.25, 1.15)
     assert risk.sandbox_level == "none"
-    assert risk.effective_score == 10.0  # 10.278125 capped
+    assert risk.effective_score == 10.0
     assert risk.effective_risk == "CRITICAL"
     assert risk.score_breakdown == "5.5 x 1.30 x 1.25 x 1.150 = 10.278125 (capped at 10.0) -> 10.0"
     assert "capped at 10.0" in risk.context_note
@@ -215,7 +212,6 @@ def test_reff_public_unsandboxed_daemon_is_capped() -> None:
 
 
 def test_breakdown_shows_the_exact_product_behind_the_score() -> None:
-    """``8.750 -> 8.7`` looked like a rounding mistake; the exact product explains it."""
     weights = (5.5, 1.30, 1.25, kernel_weight(4 / 7))
     risk = CorrelatedRisk(
         *("openssh-server", "1", "openssh", "MEDIUM", "CRITICAL", "public", False, None),
@@ -238,7 +234,7 @@ def test_reff_loopback_strict_sandbox() -> None:
     )
     risk = result.risks[0]
     assert risk.sandbox_level == "strict"
-    assert risk.effective_score == 2.8  # 9.5 x 0.50 x 0.70 x 0.85 = 2.82625
+    assert risk.effective_score == 2.8
     assert risk.effective_risk == "LOW"
 
 
@@ -268,8 +264,8 @@ def test_reff_partial_sandbox() -> None:
         kernel_pass_ratio=0.5,
     ).risks[0]
     assert (risk.sandbox_level, risk.w_sand, risk.w_kern) == ("partial", 1.0, 1.0)
-    assert risk.effective_score == 7.2  # 5.5 x 1.30 = 7.15 -> 7.2
-    assert risk.effective_risk == "CRITICAL"  # policy tier: public and not strictly sandboxed
+    assert risk.effective_score == 7.2
+    assert risk.effective_risk == "CRITICAL"
 
 
 def test_reff_unknown_sandbox_without_systemd() -> None:
@@ -279,14 +275,14 @@ def test_reff_unknown_sandbox_without_systemd() -> None:
         None,
     ).risks[0]
     assert (risk.sandbox_level, risk.w_sand) == ("unknown", 1.25)
-    assert risk.effective_score == 3.3  # 2.0 x 1.30 x 1.25 = 3.25 -> half-up
+    assert risk.effective_score == 3.3
 
 
 def test_reff_daemon_listening_outside_its_unit() -> None:
     risk = correlate(
         [finding("openssh-server", "openssh", "LOW")],
         [ListeningSocket("tcp", "0.0.0.0", 2222, "sshd")],
-        [],  # systemd available, ssh.service not active
+        [],
     ).risks[0]
     assert (risk.sandbox_level, risk.w_sand) == ("none", 1.25)
 

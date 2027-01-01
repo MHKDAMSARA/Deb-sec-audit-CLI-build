@@ -1,32 +1,3 @@
-"""Organisation policy: thresholds, switched-off controls and waivers (``--policy``).
-
-A policy is a TOML file (``deb-sec-audit init-policy`` writes a commented one)::
-
-    [limits]
-    password_min_length = 12        # Windows: win.password.min-length (default 14)
-
-    [controls]
-    disabled = ["win.accounts.administrator", "mac.sharing.*"]
-
-    [[waivers]]
-    id = "win.bitlocker.system"     # a control id, or a CVE / advisory id
-    reason = "Windows Home edition has no BitLocker; lab laptop with no customer data"
-    expires = 2027-03-31
-    owner = "it-team"               # optional
-
-* **Limits** change the numeric thresholds of a few controls (see :class:`Limits`).
-* **Disabled** controls are not evaluated: they are reported as ``SKIP`` and do not
-  count towards the score. Patterns use ``*`` and ``?`` wildcards.
-* A **waiver** accepts the risk of one failing control, or of one CVE, until its expiry
-  date. A waived control is reported as ``WAIVED`` (not counted in the score, not
-  remediated); a waived CVE leaves the risk ranking. Once a waiver expires the finding
-  counts again, so no exception lasts for ever unnoticed.
-
-Unknown keys are errors, so a typo never silently weakens a policy. The same file
-can serve Linux, Windows and macOS: ids that do not exist on this computer are
-reported as unused, not rejected.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -41,11 +12,8 @@ from typing import Any
 from deb_sec_audit.cve_scanner import CVEScanResult, PackageFinding, Vulnerability
 from deb_sec_audit.hardening import FAIL, SKIP, WAIVED, HardeningReport, Limits
 
-#: A waiver expiring within this many days is flagged in the report.
 EXPIRY_WARNING_DAYS = 14
-#: The evidence of a control the policy switched off (it is reported as SKIP).
 DISABLED_EVIDENCE = "disabled by policy"
-#: Sane bounds for each limit (inclusive), so a typo cannot disable a control.
 LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
     "password_min_length": (1, 128),
     "lockout_threshold_max": (1, 999),
@@ -61,7 +29,7 @@ _WAIVER_KEYS = {"id", "reason", "expires", "owner"}
 
 
 class PolicyError(ValueError):
-    """The policy file is unreadable or invalid (the message says where and why)."""
+    pass
 
 
 @dataclass(frozen=True)
@@ -98,11 +66,6 @@ class Policy:
         return any(fnmatchcase(control_id.lower(), p.lower()) for p in self.disabled)
 
 
-# --------------------------------------------------------------------------------------
-# Loading
-# --------------------------------------------------------------------------------------
-
-
 def _expires(value: Any, where: str) -> date:
     if isinstance(value, datetime):
         return value.date()
@@ -117,7 +80,6 @@ def _expires(value: Any, where: str) -> date:
 
 
 def parse_policy(text: str, *, path: str = "<policy>") -> Policy:
-    """Validate and load policy TOML; raises :class:`PolicyError` with a clear message."""
     try:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
@@ -191,22 +153,14 @@ def parse_policy(text: str, *, path: str = "<policy>") -> Policy:
 
 def load_policy(path: Path) -> Policy:
     try:
-        # utf-8-sig: Windows PowerShell 5.1 and older Notepad save UTF-8 with a BOM.
         text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise PolicyError(f"cannot read policy file {path}: {exc}") from exc
     return parse_policy(text, path=str(path))
 
 
-# --------------------------------------------------------------------------------------
-# Applying
-# --------------------------------------------------------------------------------------
-
-
 @dataclass
 class PolicyOutcome:
-    """What a policy changed in one scan (``policy`` in the JSON report)."""
-
     policy: Policy
     today: date
     disabled: list[str] = field(default_factory=list)
@@ -217,8 +171,6 @@ class PolicyOutcome:
     unused: list[str] = field(default_factory=list)
 
     def left_alone(self, control_ids: Iterable[str]) -> frozenset[str]:
-        """The controls a fix script must not change: switched off, or covered by a waiver
-        that has not expired, whether they fail now or not."""
         return frozenset(
             cid
             for cid in control_ids
@@ -265,7 +217,6 @@ def apply_policy(
     *,
     today: date,
 ) -> PolicyOutcome:
-    """Switch off controls and apply waivers in place; returns what changed."""
     outcome = PolicyOutcome(policy, today)
     used: set[str] = set()
 
@@ -325,12 +276,6 @@ def _waive_advisory(
     vuln: Vulnerability,
     today: date,
 ) -> Vulnerability | None:
-    """Apply the waivers to one advisory; ``None`` when nothing of it is left.
-
-    A waiver names an advisory (all of it) or a CVE. A notice such as an Ubuntu USN
-    lists many CVEs: waiving one of them removes only that CVE, so the others stay.
-    """
-
     def waiver_for(identifier: str) -> Waiver | None:
         return next((w for w in policy.waivers if w.matches(identifier)), None)
 
@@ -360,7 +305,7 @@ def _waive_advisory(
     if not waived:
         return vuln
     remaining = tuple(c for c in vuln.cves if c not in waived)
-    if not remaining:  # every CVE it lists is waived, so the advisory is too
+    if not remaining:
         record(outcome.waived_advisories, vuln.id, next(iter(waived.values())))
         return None
     for c, w in waived.items():
@@ -378,10 +323,6 @@ def _flag_expiring(
     if (waiver.expires - today).days <= EXPIRY_WARNING_DAYS and entry not in outcome.expiring_soon:
         outcome.expiring_soon.append(entry)
 
-
-# --------------------------------------------------------------------------------------
-# Template
-# --------------------------------------------------------------------------------------
 
 TEMPLATE = """\
 # deb-sec-audit policy: your organisation's rules for `deb-sec-audit scan --policy FILE`.

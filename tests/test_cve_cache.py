@@ -55,9 +55,6 @@ class Clock:
         return self.now
 
 
-# ---------------------------------------------------------------- os-release / ecosystem
-
-
 @pytest.mark.parametrize(
     ("content", "expected"),
     [
@@ -81,10 +78,6 @@ def test_parse_os_release_missing(tmp_path: Path) -> None:
     assert parse_os_release(tmp_path / "missing") == {}
 
 
-# ---------------------------------------------------------------- dpkg
-
-
-# ${Package}\t${Version}\t${source:Package}\t${source:Version}\t${Status}
 DPKG_OUT = (
     "openssh-server\t1:8.9p1-3ubuntu0.6\topenssh\t1:8.9p1-3ubuntu0.6\tinstall ok installed\n"
     "openssh-client\t1:8.9p1-3ubuntu0.6\topenssh\t1:8.9p1-3ubuntu0.6\tinstall ok installed\n"
@@ -107,7 +100,6 @@ def test_parse_dpkg_v02_layout() -> None:
     assert sorted(pkgs) == ["libfoo1", "libssl3", "openssh-client", "openssh-server"]
     assert pkgs["libssl3"].osv_name == "openssl"
     assert pkgs["libssl3"].resolution == "source"
-    # binNMU: binary version carries +b1, OSV is queried with the source version
     assert pkgs["libfoo1"].osv_version == "1.2-3"
     assert pkgs["libfoo1"].version == "1.2-3+b1"
 
@@ -129,9 +121,6 @@ def test_list_installed_packages_missing_dpkg() -> None:
     runner = FakeRunner({("dpkg-query",): ok(DPKG_OUT)})
     assert len(list_installed_packages(runner)) == 4
     assert runner.calls[0][2] == "-f=" + DPKG_FORMAT
-
-
-# ---------------------------------------------------------------- severity
 
 
 def test_cvss3_scores() -> None:
@@ -175,17 +164,14 @@ def test_normalize_vulnerability_extracts_cves() -> None:
     assert vuln.summary == "First line."
 
 
-# ---------------------------------------------------------------- cache
-
-
 def test_cache_hit_miss_and_ttl(tmp_path: Path) -> None:
     clock = Clock()
     with LocalOSVCache(tmp_path / "osv.db", clock=clock) as cache:
-        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") is None  # miss
+        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") is None
         cache.put_package("Debian:12", "openssl", "3.0.11-1", ["DSA-0001-1"])
-        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") == ["DSA-0001-1"]  # hit
+        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") == ["DSA-0001-1"]
         clock.now += CACHE_TTL_SECONDS + 1
-        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") is None  # expired
+        assert cache.get_package("Debian:12", "openssl", "3.0.11-1") is None
         assert cache.get_package("Debian:12", "openssl", "3.0.11-1", allow_stale=True) == [
             "DSA-0001-1"
         ]
@@ -202,9 +188,6 @@ def test_cache_persists_across_connections(tmp_path: Path) -> None:
         cache.put_package("Ubuntu:22.04:LTS", "openssl", "1", [])
     with LocalOSVCache(db) as cache:
         assert cache.get_package("Ubuntu:22.04:LTS", "openssl", "1") == []
-
-
-# ---------------------------------------------------------------- scanner with mock OSV
 
 
 PKGS = [
@@ -263,7 +246,7 @@ def test_scan_online_then_cached_then_offline(tmp_path: Path) -> None:
 
         second = scan_packages(PKGS, "Ubuntu:22.04:LTS", cache, client=client)
         assert second.cache_hits == 2 and second.cache_misses == 0
-        assert mock.batch_calls == 1 and mock.detail_calls == 1  # no new network calls
+        assert mock.batch_calls == 1 and mock.detail_calls == 1
 
     def no_network(request: httpx.Request) -> httpx.Response:
         raise AssertionError("offline mode must not touch the network")
@@ -302,7 +285,7 @@ def test_scan_network_error_degrades(tmp_path: Path) -> None:
         )
         assert result.errors and "querybatch failed" in result.errors[0]
         assert result.uncached == 2
-        assert cache.stats()["package_entries"] == 0  # failures are never cached
+        assert cache.stats()["package_entries"] == 0
 
 
 def test_notice_inherits_sibling_severity() -> None:
@@ -317,9 +300,6 @@ def test_notice_inherits_sibling_severity() -> None:
     assert out["USN-0002-1"] == "UNKNOWN"
 
 
-# ---------------------------------------------------------------- v0.2: source resolution
-
-
 def test_source_resolution_queries_each_source_once(tmp_path: Path) -> None:
     mock = MockOSV()
     pkgs = [
@@ -327,7 +307,7 @@ def test_source_resolution_queries_each_source_once(tmp_path: Path) -> None:
         InstalledPackage("openssl", "3.0.2-0ubuntu1.15", "openssl", "3.0.2-0ubuntu1.15"),
         InstalledPackage("libssl3", "3.0.2-0ubuntu1.15", "openssl", "3.0.2-0ubuntu1.15"),
         InstalledPackage("libfoo1", "1.2-3+b1", "foo", "1.2-3"),
-        InstalledPackage("bash", "5.1-6ubuntu1"),  # no source reported -> binary fallback
+        InstalledPackage("bash", "5.1-6ubuntu1"),
     ]
     with LocalOSVCache(tmp_path / "osv.db") as cache:
         result = scan_packages(
@@ -341,7 +321,7 @@ def test_source_resolution_queries_each_source_once(tmp_path: Path) -> None:
         ("foo", "1.2-3"),
         ("openssl", "3.0.2-0ubuntu1.15"),
     ]
-    assert result.packages_scanned == 4  # duplicate binary row collapsed
+    assert result.packages_scanned == 4
     assert result.resolution_counts == {"source": 3, "binary": 1}
     assert [(f.package, f.source, f.resolution) for f in result.findings] == [
         ("libssl3", "openssl", "source"),
@@ -364,7 +344,7 @@ def test_advisories_deduplicated_per_binary_package(tmp_path: Path) -> None:
             for q in json.loads(request.content)["queries"]:
                 if q.get("page_token") == "page-2":
                     usn_stub = {"id": usn["id"], "modified": usn["modified"]}
-                    results.append({"vulns": [stub, usn_stub]})  # repeats page 1's advisory
+                    results.append({"vulns": [stub, usn_stub]})
                 elif q["package"]["name"] == "openssl":
                     results.append({"vulns": [stub, stub], "next_page_token": "page-2"})
                 else:
@@ -381,10 +361,10 @@ def test_advisories_deduplicated_per_binary_package(tmp_path: Path) -> None:
             client=OSVClient(transport=httpx.MockTransport(handler)),
         )
     findings = {f.package: f for f in result.findings}
-    for name in ("libssl3", "openssl"):  # every binary built from the source is covered
+    for name in ("libssl3", "openssl"):
         ids = [v.id for v in findings[name].vulnerabilities]
         assert ids == ["UBUNTU-CVE-2024-0001", "USN-0001-1"]
-    assert result.vulnerability_count == 4  # 2 advisories x 2 binary packages
+    assert result.vulnerability_count == 4
     assert result.unique_cves == 1
     notice = findings["openssl"].vulnerabilities[1]
     assert (notice.severity, notice.severity_source, notice.base_score) == (
@@ -392,9 +372,6 @@ def test_advisories_deduplicated_per_binary_package(tmp_path: Path) -> None:
         "inherited",
         8.0,
     )
-
-
-# ---------------------------------------------------------------- v0.2: base scores
 
 
 def test_base_score_follows_severity_source() -> None:
@@ -495,8 +472,6 @@ def test_cache_migrates_v01_schema(tmp_path: Path) -> None:
         assert cache.stats()["schema_version"] == 3
 
 
-# ---------------------------------------------------------------- v0.3: rpm / apk / multi-ecosystem
-
 from deb_sec_audit.cve_scanner import (  # noqa: E402
     RPM_QUERYFORMAT,
     default_cache_path,
@@ -505,7 +480,6 @@ from deb_sec_audit.cve_scanner import (  # noqa: E402
     source_rpm_name,
 )
 
-# %{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SOURCERPM}
 RPM_OUT = (
     "openssl-libs\t1\t3.0.7\t25.el9_3\tx86_64\topenssl-3.0.7-25.el9_3.src.rpm\n"
     "openssl\t1\t3.0.7\t25.el9_3\tx86_64\topenssl-3.0.7-25.el9_3.src.rpm\n"
@@ -535,7 +509,7 @@ o:busybox
 
 
 def test_rpm_queryformat_columns() -> None:
-    assert RPM_QUERYFORMAT.count("\\t") == 5  # literal \t escapes, expanded by rpm itself
+    assert RPM_QUERYFORMAT.count("\\t") == 5
     assert RPM_QUERYFORMAT.startswith("%{NAME}") and "%{SOURCERPM}" in RPM_QUERYFORMAT
 
 
@@ -554,7 +528,7 @@ def test_parse_rpm_output_keeps_epoch_and_all_kernels() -> None:
         "1:3.0.7-25.el9_3",
         "source",
     )
-    assert ("bash", "5.1.8-9.el9") in by  # epoch 0 -> no prefix
+    assert ("bash", "5.1.8-9.el9") in by
     kernels = [p for p in pkgs if p.name == "kernel-core"]
     assert len(kernels) == 2 and {k.osv_name for k in kernels} == {"kernel"}
     assert not any(p.name == "gpg-pubkey" for p in pkgs)
@@ -621,7 +595,6 @@ def test_scan_unions_advisories_across_ecosystems(tmp_path: Path) -> None:
             "RHSA-2024:0001",
             "RHSA-2024:0002",
         ]
-        # second run: every (ecosystem, source) pair now comes from the cache
         again = scan_packages(pkgs, [baseos, appstream], cache, offline=True)
         assert again.cache_misses == 0 and again.uncached == 0
         assert [f.package for f in again.findings] == [f.package for f in result.findings]

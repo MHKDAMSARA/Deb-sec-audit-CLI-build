@@ -1,17 +1,3 @@
-"""Laptop and desktop controls for Linux: disk encryption, Secure Boot, screen lock and
-automatic login.
-
-* ``disk.encryption`` and ``boot.secureboot`` protect a machine that can be stolen or
-  opened, so they are evaluated on physical laptops and desktops only. Servers, virtual
-  machines, containers and WSL report them as ``SKIP``, with the reason.
-* ``desktop.screenlock`` and ``login.autologin`` are evaluated wherever a desktop or a
-  graphical login manager is installed, virtual machines included.
-
-Everything is read from ``/proc``, ``/sys``, ``/etc`` and the users' own settings
-(``gsettings``, ``kscreenlockerrc``). Nothing here needs root, and nothing is changed.
-All roots, the user identity and the command runner are injectable for tests.
-"""
-
 from __future__ import annotations
 
 import os
@@ -34,9 +20,6 @@ from deb_sec_audit.hardening import (
 
 DEFAULT_ROOT = Path("/")
 
-# --------------------------------------------------------------------------------------
-# Form factor
-# --------------------------------------------------------------------------------------
 
 LAPTOP = "laptop"
 DESKTOP = "desktop"
@@ -46,7 +29,6 @@ CONTAINER = "container"
 WSL = "WSL"
 UNKNOWN = "unknown"
 
-#: SMBIOS chassis types (DMI ``chassis_type``), as named by the specification.
 CHASSIS_NAMES = {
     1: "Other",
     2: "Unknown",
@@ -88,7 +70,6 @@ CHASSIS_NAMES = {
 LAPTOP_CHASSIS = frozenset({8, 9, 10, 11, 14, 30, 31, 32})
 DESKTOP_CHASSIS = frozenset({3, 4, 5, 6, 7, 13, 15, 16, 24, 35, 36})
 SERVER_CHASSIS = frozenset({17, 22, 23, 25, 26, 27, 28, 29})
-#: DMI vendor/product strings of hypervisors and clouds (searched case-insensitively).
 _VM_DMI = re.compile(
     r"QEMU|KVM|VMware|VirtualBox|innotek|Xen|Bochs|Parallels|Amazon EC2|"
     r"Google Compute Engine|OpenStack|BHYVE|Apple Virtualization|"
@@ -100,14 +81,11 @@ _OVERLAY_FS = frozenset({"overlay", "aufs", "composefs"})
 
 @dataclass(frozen=True)
 class FormFactor:
-    """What kind of machine this is, and how that was decided."""
-
     kind: str
     evidence: str
 
     @property
     def endpoint(self) -> bool:
-        """A physical laptop or desktop: the machines disk encryption is for."""
         return self.kind in (LAPTOP, DESKTOP)
 
 
@@ -133,7 +111,6 @@ def _listdir(path: Path) -> list[str]:
 
 
 def _under(root: Path, absolute: str) -> Path:
-    """``absolute`` (a path on the audited system) inside the audit ``root``."""
     return root / absolute.lstrip("/")
 
 
@@ -143,7 +120,6 @@ def _chassis_type(sys_root: Path) -> int | None:
 
 
 def _system_battery(sys_root: Path) -> str | None:
-    """Name of a battery that powers the system (not a mouse or a headset)."""
     supplies = sys_root / "class/power_supply"
     for name in _listdir(supplies):
         kind = (_read(supplies / name / "type") or "").strip()
@@ -162,8 +138,6 @@ def _container_marker(root: Path, proc_root: Path, mounts: Sequence[MountEntry])
     if match:
         return f"PID 1 environment: container={match.group(1).decode(errors='replace')}"
     top = root_mount(mounts)
-    # A container's lower layers are host paths it cannot see. On overlayroot, Raspberry
-    # Pi OS's overlay file system or a live session they are visible.
     if (
         top is not None
         and top.fstype in _OVERLAY_FS
@@ -192,7 +166,6 @@ def detect_form_factor(
     sys_root: Path = DEFAULT_SYS,
     mounts: Sequence[MountEntry] | None = None,
 ) -> FormFactor:
-    """Laptop, desktop, server, virtual machine, container, WSL or unknown."""
     if mounts is None:
         mounts = read_mountinfo(proc_root)
     marker = _container_marker(root, proc_root, mounts)
@@ -213,7 +186,7 @@ def detect_form_factor(
     if chassis in DESKTOP_CHASSIS:
         return FormFactor(DESKTOP, chassis_text)
     battery = _system_battery(sys_root)
-    if battery:  # firmware that does not name its chassis, as on many ARM laptops
+    if battery:
         return FormFactor(LAPTOP, f"system battery {battery}")
     if chassis is None:
         return FormFactor(UNKNOWN, "no DMI chassis type and no system battery")
@@ -221,7 +194,6 @@ def detect_form_factor(
 
 
 def _not_endpoint(form: FormFactor, on_windows: str) -> str:
-    """Why a laptop control is skipped; ``on_windows`` names what covers it under WSL."""
     if form.kind == WSL:
         return f"WSL ({form.evidence}): {on_windows}"
     if form.kind == VM:
@@ -231,20 +203,13 @@ def _not_endpoint(form: FormFactor, on_windows: str) -> str:
     return f"{form.kind} ({form.evidence}): for laptops and desktops"
 
 
-# --------------------------------------------------------------------------------------
-# Mounts and block devices
-# --------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class MountEntry:
-    """One line of ``/proc/self/mountinfo``."""
-
     mount_point: str
     fstype: str
     source: str
-    device: str  # major:minor
-    options: str = ""  # per-superblock options, e.g. an overlay's lowerdir=
+    device: str
+    options: str = ""
 
 
 def _unescape(value: str) -> str:
@@ -266,7 +231,6 @@ def parse_mountinfo(text: str) -> list[MountEntry]:
 
 
 def _lower_dirs(mount: MountEntry) -> list[str]:
-    """The ``lowerdir=`` layers of an overlay mount, as absolute paths."""
     for option in mount.options.split(","):
         if option.startswith("lowerdir="):
             layers = _unescape(option.removeprefix("lowerdir=")).split(":")
@@ -279,14 +243,11 @@ def read_mountinfo(proc_root: Path = DEFAULT_PROC) -> list[MountEntry]:
 
 
 def find_mount(mounts: Sequence[MountEntry], mount_point: str) -> MountEntry | None:
-    """The mount visible at ``mount_point`` (the last one mounted there)."""
     found = [m for m in mounts if m.mount_point == mount_point]
     return found[-1] if found else None
 
 
 def root_mount(mounts: Sequence[MountEntry]) -> MountEntry | None:
-    """``/``; for an overlay ``/``, the filesystem that holds its data: ``/sysroot`` on
-    image-based systems (OSTree, composefs), or the lower layer on overlayroot."""
     top = find_mount(mounts, "/")
     if top is None or top.fstype not in _OVERLAY_FS:
         return top
@@ -309,9 +270,6 @@ def _containing_mount(mounts: Sequence[MountEntry], path: str) -> MountEntry | N
 
 
 class BlockDevices:
-    """``/sys/class/block``: device-mapper names, encryption layers and their slaves."""
-
-    #: dm-crypt UUID prefixes that are integrity or verity layers, not encryption.
     _NOT_ENCRYPTION = frozenset({"VERITY", "INTEGRITY", "SUBDEV"})
 
     def __init__(self, sys_root: Path = DEFAULT_SYS) -> None:
@@ -325,7 +283,6 @@ class BlockDevices:
         return self._by_number.get(major_minor)
 
     def by_path(self, path: str) -> str | None:
-        """``/dev/mapper/NAME``, ``/dev/dm-N`` or ``/dev/sdXN`` -> kernel name."""
         if path.startswith("/dev/mapper/"):
             wanted = path.removeprefix("/dev/mapper/")
             return next((n for n in self.names if self.dm_name(n) == wanted), None)
@@ -339,7 +296,6 @@ class BlockDevices:
         return (_read(self.base / name / "dm/uuid") or "").strip()
 
     def crypt_kind(self, name: str) -> str | None:
-        """``LUKS2``, ``LUKS1``, ``PLAIN``, ``BITLK``... for a dm-crypt device."""
         match = re.match(r"CRYPT-([A-Z0-9]+)-", self._uuid(name))
         if match and match.group(1) not in self._NOT_ENCRYPTION:
             return match.group(1)
@@ -356,7 +312,6 @@ class BlockDevices:
         return name
 
     def encryption(self, name: str, depth: int = 0) -> tuple[str | None, str]:
-        """(encryption kind or ``None``, the device chain that decided it)."""
         kind = self.crypt_kind(name)
         label = self._label(name)
         slaves = _listdir(self.base / name / "slaves")
@@ -364,19 +319,17 @@ class BlockDevices:
             return kind, label
         below = [self.encryption(slave, depth + 1) for slave in slaves]
         plain = next((chain for k, chain in below if k is None), None)
-        if plain is not None:  # a single unencrypted member exposes the data
+        if plain is not None:
             return None, f"{label} → {plain}"
         return below[0][0], f"{label} → " + " + ".join(chain for _, chain in below)
 
 
 @dataclass(frozen=True)
 class Encryption:
-    """Encryption of one mount or swap area."""
-
-    what: str  # "/", "/home", "swap /dev/dm-2"
-    kind: str | None  # "LUKS2", "ZFS aes-256-gcm", "zram"... None: not encrypted
-    chain: str  # how it was decided
-    unknown: str = ""  # set when it could not be decided
+    what: str
+    kind: str | None
+    chain: str
+    unknown: str = ""
 
     @property
     def encrypted(self) -> bool:
@@ -386,7 +339,6 @@ class Encryption:
 def mount_encryption(
     mount: MountEntry, devices: BlockDevices, runner: CommandRunner = run_command
 ) -> Encryption:
-    """Is the filesystem of ``mount`` on an encrypted device?"""
     what = mount.mount_point
     if mount.fstype == "zfs":
         return _zfs_encryption(what, mount.source, devices, runner)
@@ -402,8 +354,6 @@ def mount_encryption(
 def _zfs_encryption(
     what: str, dataset: str, devices: BlockDevices, runner: CommandRunner
 ) -> Encryption:
-    """ZFS native encryption of ``dataset``; without it, whether every device of its pool
-    is encrypted (ZFS on LUKS)."""
     result = runner(["zfs", "get", "-H", "-o", "value", "encryption", dataset])
     if result is None or not result.ok or not result.stdout.strip():
         return Encryption(what, None, "", f"zfs get encryption {dataset} failed")
@@ -436,7 +386,6 @@ def swap_encryption(
     devices: BlockDevices,
     runner: CommandRunner = run_command,
 ) -> list[Encryption]:
-    """Each active swap area from ``/proc/swaps``."""
     found: list[Encryption] = []
     for line in (_read(proc_root / "swaps") or "").splitlines()[1:]:
         fields = line.split()
@@ -464,10 +413,6 @@ def swap_encryption(
     return found
 
 
-# --------------------------------------------------------------------------------------
-# disk.encryption
-# --------------------------------------------------------------------------------------
-
 DISK_ENCRYPTION = ControlSpec(
     "disk.encryption",
     "encryption",
@@ -479,7 +424,6 @@ DISK_ENCRYPTION = ControlSpec(
     "encrypt in place offline with cryptsetup reencrypt --encrypt (cryptsetup-reencrypt(8)). "
     "Put swap on an encrypted volume or use zram.",
 )
-#: Data-holding mount points checked besides / when they are separate filesystems.
 DATA_MOUNTS = ("/home", "/var")
 
 
@@ -507,7 +451,7 @@ def check_disk_encryption(
         mount = find_mount(mounts, point)
         if mount is not None and mount.device != top.device:
             state = mount_encryption(mount, devices, runner)
-            if not state.unknown:  # network or virtual filesystems are out of scope
+            if not state.unknown:
                 areas.append(state)
     areas += swap_encryption(proc_root, mounts, devices, runner)
     decided = [a for a in areas if not a.unknown]
@@ -522,10 +466,6 @@ def check_disk_encryption(
     actual = "on: " + ", ".join(f"{a.what} ({a.kind})" for a in decided)
     return DISK_ENCRYPTION.result(PASS, actual, evidence, severity=severity)
 
-
-# --------------------------------------------------------------------------------------
-# boot.secureboot
-# --------------------------------------------------------------------------------------
 
 EFI_GLOBAL = "8be4df61-93ca-11d2-aa0d-00e098032b8c"
 SECURE_BOOT = ControlSpec(
@@ -542,7 +482,6 @@ SECURE_BOOT = ControlSpec(
 
 
 def _efi_flag(efivars: Path, name: str) -> int | None:
-    """Value of a one-byte global EFI variable (efivarfs: 4 attribute bytes, then data)."""
     data = _read_bytes(efivars / f"{name}-{EFI_GLOBAL}")
     return data[4] if data is not None and len(data) >= 5 else None
 
@@ -569,16 +508,9 @@ def check_secure_boot(form: FormFactor, sys_root: Path = DEFAULT_SYS) -> CheckRe
     return SECURE_BOOT.result(PASS if state == 1 else FAIL, "on" if state == 1 else "off", evidence)
 
 
-# --------------------------------------------------------------------------------------
-# Users and config files
-# --------------------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class Identity:
-    """Who runs the audit: decides whose desktop settings are read."""
-
-    uid: int | None  # None where there are no POSIX ids (tests on Windows)
+    uid: int | None
     user: str | None
     sudo_user: str | None
 
@@ -597,7 +529,7 @@ class DesktopUser:
     name: str
     uid: int
     home: str
-    is_self: bool  # the auditing user: settings are read without switching user
+    is_self: bool
 
 
 def _passwd(root: Path) -> list[tuple[str, int, str, str]]:
@@ -619,13 +551,10 @@ def _login_defs(root: Path) -> tuple[int, int]:
 
 
 def _nss_account(root: Path, key: str | int) -> tuple[str, int, str] | None:
-    """An account (by name or uid) from the system's user database, which also covers
-    LDAP, SSSD and systemd-homed users missing from ``/etc/passwd``. Only when auditing
-    the running system."""
     if root != DEFAULT_ROOT:
         return None
     try:
-        import pwd  # POSIX only
+        import pwd
 
         entry = pwd.getpwnam(key) if isinstance(key, str) else pwd.getpwuid(key)
     except (ImportError, KeyError, OverflowError):
@@ -634,8 +563,6 @@ def _nss_account(root: Path, key: str | int) -> tuple[str, int, str] | None:
 
 
 def desktop_users(root: Path, identity: Identity) -> list[DesktopUser]:
-    """The person at this desktop: the sudo caller, the auditing user, or (run as root
-    with no caller, e.g. by the daily job) every login account with a home directory."""
     users = _passwd(root)
     if identity.uid == 0:
         if identity.sudo_user and identity.sudo_user != "root":
@@ -671,11 +598,10 @@ class IniEntry:
     value: str
     path: str
     line: int
-    immutable: bool = False  # KDE kiosk ``[$i]``
+    immutable: bool = False
 
 
 def parse_ini(text: str, path: str = "") -> list[IniEntry]:
-    """Keyfile / INI entries in file order (``#`` and ``;`` comments, KDE ``[$i]``)."""
     entries: list[IniEntry] = []
     section, section_locked = "", False
     file_locked = False
@@ -735,29 +661,22 @@ def _installed(root: Path, *paths: str) -> bool:
     return any(_under(root, p).exists() for p in paths)
 
 
-# --------------------------------------------------------------------------------------
-# desktop.screenlock
-# --------------------------------------------------------------------------------------
-
 SCREEN_LOCK = ControlSpec(
     "desktop.screenlock",
     "session",
     "Desktop locks when idle",
-    "",  # set from the limits
+    "",
     "MEDIUM",
 )
 
 
 @dataclass(frozen=True)
 class GSettingsDesktop:
-    """A desktop whose lock settings live in GSettings (GNOME and its relatives)."""
-
     name: str
     binaries: tuple[str, ...]
     screensaver: str
     session: str
     lockdown: str
-    #: Seconds per unit of ``idle-delay`` and ``lock-delay`` (MATE counts minutes).
     unit: int
     fix: str
 
@@ -805,7 +724,6 @@ KDE_FIX = (
     "unlocking without a password for 5 seconds at most ([Daemon] Autolock=true, Timeout=5, "
     "LockGrace=5 in ~/.config/kscreenlockerrc)"
 )
-#: Desktops whose screen lock this version does not read.
 OTHER_DESKTOPS = {
     "Xfce": "/usr/bin/xfce4-session",
     "LXQt": "/usr/bin/lxqt-session",
@@ -818,11 +736,9 @@ OTHER_DESKTOPS = {
 
 @dataclass(frozen=True)
 class LockState:
-    """One desktop's screen lock for one user."""
-
     desktop: str
     user: str
-    ok: bool | None  # None: could not be read
+    ok: bool | None
     text: str
     evidence: str
     fix: str = ""
@@ -855,7 +771,7 @@ def _judge(
 
 def _gsettings_get(runner: CommandRunner, user: DesktopUser, schema: str, key: str) -> str | None:
     args = ["gsettings", "get", schema, key]
-    if not user.is_self:  # root reads the user's own dconf database as that user
+    if not user.is_self:
         switch = ["runuser", "-u", user.name, "--", "env", "-u", "XDG_CONFIG_HOME"]
         args = [*switch, f"HOME={user.home}", *args]
     result = runner(args)
@@ -871,8 +787,6 @@ def gsettings_lock(
     runner: CommandRunner = run_command,
     limits: Limits = DEFAULT_LIMITS,
 ) -> LockState:
-    """Screen lock of a GSettings desktop, as ``gsettings`` resolves it for ``user``
-    (the user's value, else the administrator's dconf default, else the schema's)."""
     keys = {
         "lock-enabled": desktop.screensaver,
         "lock-delay": desktop.screensaver,
@@ -905,8 +819,6 @@ def gsettings_lock(
 
 
 def kde_lock(root: Path, user: DesktopUser, limits: Limits = DEFAULT_LIMITS) -> LockState:
-    """KDE Plasma screen locker: ``/etc/xdg/kscreenlockerrc``, then the user's file
-    (kiosk ``[$i]`` entries in the system file cannot be overridden)."""
     paths = ["/etc/xdg/kscreenlockerrc", f"{user.home.rstrip('/')}/.config/kscreenlockerrc"]
     values: dict[str, IniEntry] = {}
     locked: set[str] = set()
@@ -977,17 +889,13 @@ def check_screen_lock(
     if unread or others:
         evidence += f"; not read: {', '.join(unread + others)}"
     actual = "; ".join(f"{s.desktop}{f' ({s.user})' if many else ''}: {s.text}" for s in read)
-    if unread:  # a PASS must not hide a user or desktop that was never checked
+    if unread:
         actual += f"; could not read {', '.join(unread)}"
     failed = [s for s in read if not s.ok]
     fixes = list(dict.fromkeys(s.fix for s in (failed or read) if s.fix))
     spec = replace(spec, remediation=" | ".join(fixes))
     return spec.result(FAIL if failed else PASS, actual, evidence)
 
-
-# --------------------------------------------------------------------------------------
-# login.autologin
-# --------------------------------------------------------------------------------------
 
 AUTOLOGIN = ControlSpec(
     "login.autologin",
@@ -1000,7 +908,6 @@ GDM_BINARIES = ("/usr/sbin/gdm3", "/usr/sbin/gdm", "/usr/bin/gdm")
 GDM_FILES = ("/etc/gdm3/custom.conf", "/etc/gdm3/daemon.conf", "/etc/gdm/custom.conf")
 LIGHTDM_BINARIES = ("/usr/sbin/lightdm", "/usr/bin/lightdm")
 SDDM_BINARIES = ("/usr/bin/sddm",)
-#: agetty's ``--autologin USER``, ``--autologin=USER``, ``-a USER`` or ``-aUSER``.
 _GETTY_AUTOLOGIN = re.compile(r"(?:--autologin(?:=|\s+)|\s-a\s*)([^\s=-]\S*)")
 
 
@@ -1019,8 +926,6 @@ def _last(entries: Sequence[IniEntry], key: str) -> IniEntry | None:
 
 
 def _gdm_files(root: Path) -> list[str]:
-    """The GDM config files to read. A GDM build reads one file (Debian: daemon.conf,
-    Ubuntu: custom.conf); when both exist, the one the gdm3 package ships is it."""
     present = [p for p in GDM_FILES if _under(root, p).is_file()]
     shipped = set((_read(_under(root, "/var/lib/dpkg/info/gdm3.conffiles")) or "").split())
     return [p for p in present if p in shipped] or present
@@ -1057,10 +962,9 @@ def lightdm_autologin(root: Path) -> list[Autologin]:
     final: dict[str, IniEntry] = {}
     for entry in _ini_files(root, files):
         if entry.section.startswith("Seat") and entry.key == "autologin-user":
-            # [SeatDefaults] is the old name of [Seat:*]; later files override earlier ones
             seat = "Seat:*" if entry.section == "SeatDefaults" else entry.section
             final[seat] = entry
-    if "Seat:seat0" in final:  # the first seat's own setting overrides [Seat:*] for it
+    if "Seat:seat0" in final:
         final.pop("Seat:*", None)
     return [
         Autologin(
@@ -1089,7 +993,6 @@ def sddm_autologin(root: Path) -> list[Autologin]:
 
 
 def getty_autologin(root: Path) -> list[Autologin]:
-    """``agetty --autologin`` in a systemd getty or autovt override (console auto-login)."""
     found = []
     base = "/etc/systemd/system"
     for unit in _listdir(_under(root, base)):
@@ -1141,11 +1044,6 @@ def check_autologin(root: Path = DEFAULT_ROOT) -> CheckResult:
     return AUTOLOGIN.result(PASS, "off", f"no automatic login configured for {', '.join(managers)}")
 
 
-# --------------------------------------------------------------------------------------
-# Entry point
-# --------------------------------------------------------------------------------------
-
-
 def run_endpoint_checks(
     *,
     root: Path = DEFAULT_ROOT,
@@ -1155,7 +1053,6 @@ def run_endpoint_checks(
     identity: Identity | None = None,
     limits: Limits = DEFAULT_LIMITS,
 ) -> tuple[FormFactor, list[CheckResult]]:
-    """The four laptop and desktop controls, and the detected form factor."""
     mounts = read_mountinfo(proc_root)
     form = detect_form_factor(root, proc_root, sys_root, mounts)
     checks = [

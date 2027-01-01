@@ -1,6 +1,3 @@
-"""v0.3 multi-distro behaviour: firewalld, SELinux/MAC selection, dnf/zypper updates,
-/proc/net sockets, systemd aliases, RHEL service names, remediation and duplicates."""
-
 from __future__ import annotations
 
 import os
@@ -42,9 +39,6 @@ def by_id(results: list[CheckResult]) -> dict[str, CheckResult]:
     return {r.control_id: r for r in results}
 
 
-# ---------------------------------------------------------------- firewalld
-
-
 def test_firewalld_running_passes() -> None:
     result = check_firewall(FakeRunner({("firewall-cmd", "--state"): ok("running\n")}))
     assert (result.status, result.actual) == (PASS, "firewalld: running")
@@ -56,9 +50,6 @@ def test_firewalld_not_running_fails() -> None:
     result = check_firewall(FakeRunner({("firewall-cmd", "--state"): stopped}))
     assert result.status == FAIL
     assert "firewalld: not running" in (result.actual or "")
-
-
-# ---------------------------------------------------------------- SELinux and MAC selection
 
 
 def selinux_tree(
@@ -122,7 +113,7 @@ def test_mac_selection(tmp_path: Path, lsm: str | None, family: str, expected_pr
 def test_mac_lsm_states(tmp_path: Path) -> None:
     sys_root = tmp_path / "sys"
     sys_root.mkdir()
-    assert check_mac(sys_root, tmp_path, None, "alpine")[0].status == SKIP  # list unreadable
+    assert check_mac(sys_root, tmp_path, None, "alpine")[0].status == SKIP
     write_tree(sys_root, {"kernel/security/lsm": "capability,landlock,yama"})
     result = check_mac(sys_root, tmp_path, None, "alpine")[0]
     assert (result.control_id, result.status, result.actual) == (
@@ -131,8 +122,6 @@ def test_mac_lsm_states(tmp_path: Path) -> None:
         "capability,landlock,yama",
     )
 
-
-# ---------------------------------------------------------------- dnf / zypper updates
 
 TIMERS = ("dnf-automatic-install.timer", "dnf-automatic.timer", "dnf5-automatic.timer")
 
@@ -165,7 +154,7 @@ def dnf_conf(tmp_path: Path, apply: str | None, dnf5: str | None = None) -> Path
         ({"dnf-automatic.timer"}, "yes", None, PASS),
         ({"dnf-automatic.timer"}, "no", None, FAIL),
         ({"dnf-automatic-install.timer"}, None, None, PASS),
-        ({"dnf5-automatic.timer"}, "no", "yes", PASS),  # dnf5 drop-in overrides dnf4 file
+        ({"dnf5-automatic.timer"}, "no", "yes", PASS),
         (set(), "yes", None, FAIL),
     ],
 )
@@ -182,7 +171,7 @@ def test_dnf_automatic_evidence_and_skip(tmp_path: Path) -> None:
     result = check_dnf_automatic(etc, timer_runner({"dnf-automatic.timer"}))
     assert result.actual == "dnf-automatic.timer enabled; apply_updates=yes"
     assert result.evidence.endswith("dnf/automatic.conf:3")
-    assert check_dnf_automatic(etc, FakeRunner({})).status == SKIP  # no systemctl
+    assert check_dnf_automatic(etc, FakeRunner({})).status == SKIP
 
 
 def test_zypper_automatic(tmp_path: Path) -> None:
@@ -206,8 +195,6 @@ def test_update_dispatch_per_family(tmp_path: Path) -> None:
     suse = check_automatic_updates("suse", etc_root=tmp_path, runner=FakeRunner({}))
     assert [r.control_id for r in suse] == ["zypper.automatic-updates"]
 
-
-# ---------------------------------------------------------------- /proc/net sockets
 
 PROC_TCP = """\
   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -233,7 +220,7 @@ def test_parse_proc_net() -> None:
     assert parse_proc_net(PROC_TCP6, "tcp") == [
         ("::", 22, 2001),
         ("::1", 80, 2002),
-        ("127.0.0.1", 53, 2003),  # IPv4-mapped address is unwrapped
+        ("127.0.0.1", 53, 2003),
     ]
     assert parse_proc_net(PROC_UDP, "udp") == [("127.0.0.53", 53, 3001)]
 
@@ -276,9 +263,6 @@ def test_audit_falls_back_to_proc_net(tmp_path: Path) -> None:
     assert "listening sockets read from /proc/net" in " ".join(report.notes)
 
 
-# ---------------------------------------------------------------- systemd aliases
-
-
 def test_systemd_aliases_collapse_to_canonical_unit() -> None:
     show = "Id=ssh.service\n" + systemctl_show(nnp="yes", protect_system="strict", pid=812)
 
@@ -291,9 +275,6 @@ def test_systemd_aliases_collapse_to_canonical_unit() -> None:
 
     services = collect_services(runner)
     assert [s.unit for s in services or []] == ["ssh.service"]
-
-
-# ---------------------------------------------------------------- RHEL-family end to end
 
 
 def test_rhel_family_audit_uses_selinux_and_dnf(tmp_path: Path) -> None:
@@ -346,11 +327,8 @@ def test_remediation_for_rhel_and_suse_findings() -> None:
     assert "run systemctl enable --now dnf-automatic.timer" in script
     assert "dnf5-plugin-automatic" in script
     assert "[zypper.automatic-updates]" in script and "[selinux.enforcing]" in script
-    assert "unattended-upgrades" not in script  # APT section only for apt.* controls
+    assert "unattended-upgrades" not in script
     assert "if systemctl cat ssh.service >/dev/null 2>&1; then ssh_unit=ssh.service; fi" in script
-
-
-# ---------------------------------------------------------------- duplicate package names
 
 
 def test_multiple_installed_versions_stay_distinct() -> None:

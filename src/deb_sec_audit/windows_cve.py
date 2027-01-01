@@ -1,24 +1,3 @@
-"""Windows OS CVE scan backed by the Microsoft Security Update Guide (MSRC).
-
-1. The host's MSRC product name comes from the collected OS facts (client or server,
-   build, ``DisplayVersion``, Server Core, native CPU architecture), for example
-   ``Windows 11 Version 24H2 for x64-based Systems`` or ``Windows Server 2025``.
-2. Starting with the newest monthly release, the Security Update Guide API lists
-   every CVE fixed for that product, with Microsoft's severity, the CVSS score and the
-   KB articles and build numbers that fix it.
-3. A CVE is **fixed** on this host when the installed build (``10.0.<build>.<UBR>``)
-   is at least the lowest build of a regular security update that fixes it, or when
-   one of its KB articles is installed. Hotpatch updates count only when installed:
-   their build numbers sit below the regular cumulative update of the same month.
-4. Cumulative updates contain every earlier fix, so the walk stops at the first month
-   in which every CVE is fixed, at most :data:`MAX_MONTHS` months back.
-
-Missing CVEs are grouped by component, taken from the CVE title (``Windows SMB
-Server Remote Code Execution Vulnerability`` -> ``Windows SMB Server``), so the
-correlator can match components to listening services. Exploited-in-the-wild flags
-come from the CISA KEV catalog.
-"""
-
 from __future__ import annotations
 
 import re
@@ -55,16 +34,11 @@ DETAIL_FEED = "msrc-cve"
 WINDOWS_FEED = "msrc-windows-out"
 PRODUCT_TTL = 30 * 24 * 60 * 60
 DETAIL_TTL = 7 * 24 * 60 * 60
-#: Releases searched for a product's spelling. MSRC opens a month's release with its
-#: first CVE (often Azure or open source), days before Patch Tuesday: skip past those.
 RESOLVE_RELEASES = 6
-#: Every Patch Tuesday updates Windows Server, which is supported for a decade; its
-#: presence tells a month whose Windows updates are out from one that only opened.
 SERVER_PROBE = "Windows Server 20"
 
 FIXED, MISSING, UNKNOWN = "fixed", "missing", "unknown"
 
-#: Server releases by build number, for captions without a year.
 SERVER_BY_BUILD: dict[int, str] = {
     26100: "Windows Server 2025",
     20348: "Windows Server 2022",
@@ -76,7 +50,6 @@ SERVER_BY_BUILD: dict[int, str] = {
 SERVER_23H2_BUILD = 25398
 SERVER_23H2 = "Windows Server 2022, 23H2 Edition"
 SERVER_CORE = " (Server Core installation)"
-#: ``PROCESSOR_ARCHITECTURE`` -> the suffix MSRC uses in client product names.
 ARCH_SUFFIX: dict[str, str] = {
     "AMD64": "x64-based Systems",
     "ARM64": "ARM64-based Systems",
@@ -94,14 +67,7 @@ _IMPACT_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 _BUILD = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
-#: A release ID: ``2026-Nov``, but MSRC has also served ``Dec-2026``, ``2018-FEB`` and
-#: ``2017-May-B``. IDs end up in fix-script comments, so nothing else is accepted.
 _RELEASE_ID = re.compile(r"[0-9A-Za-z-]{1,20}")
-
-
-# --------------------------------------------------------------------------------------
-# Host identity
-# --------------------------------------------------------------------------------------
 
 
 def _int(value: Any) -> int | None:
@@ -115,7 +81,6 @@ def _int(value: Any) -> int | None:
 
 
 def parse_build(text: Any) -> tuple[int, int, int, int] | None:
-    """``"10.0.26100.2605"`` -> ``(10, 0, 26100, 2605)``; ``None`` if malformed."""
     value = str(text or "").strip()
     if not _BUILD.match(value):
         return None
@@ -128,7 +93,6 @@ def _build_text(build: tuple[int, ...]) -> str:
 
 
 def msrc_product_name(os_facts: dict[str, Any]) -> str | None:
-    """The Security Update Guide product name for this Windows installation."""
     build = _int(os_facts.get("build"))
     if build is None:
         return None
@@ -137,19 +101,17 @@ def msrc_product_name(os_facts: dict[str, Any]) -> str | None:
     product_type = _int(os_facts.get("product_type")) or 1
     if product_type != 1 or installation.startswith("server") or "Server" in caption:
         if build == SERVER_23H2_BUILD:
-            return SERVER_23H2 + SERVER_CORE  # 23H2 shipped as Server Core only
+            return SERVER_23H2 + SERVER_CORE
         match = re.search(r"Windows Server (\d{4}(?: R2)?)", caption)
         name = f"Windows Server {match.group(1)}" if match else SERVER_BY_BUILD.get(build)
         if name is None:
             return None
         return name + SERVER_CORE if installation == "server core" else name
-    # Facts from before v0.5 carry no architecture: assume the common x64 case.
     arch = ARCH_SUFFIX.get(str(os_facts.get("arch") or "AMD64").strip().upper())
     if arch is None:
         return None
     if build == 10240:
         return f"Windows 10 for {arch}"
-    # DisplayVersion (20H2 and later) names the release; older builds use ReleaseId.
     version = str(os_facts.get("display_version") or os_facts.get("release_id") or "").strip()
     if not version:
         return None
@@ -159,11 +121,8 @@ def msrc_product_name(os_facts: dict[str, Any]) -> str | None:
 
 @dataclass(frozen=True)
 class WindowsHost:
-    """What the scan compares against MSRC data."""
-
     product: str
     build: tuple[int, int, int, int]
-    #: Installed KB numbers, digits only (``"5046617"``).
     hotfixes: frozenset[str] = frozenset()
 
     @property
@@ -172,7 +131,6 @@ class WindowsHost:
 
 
 def windows_host(os_facts: dict[str, Any]) -> WindowsHost | None:
-    """Build the scan target from the collected OS facts; ``None`` if incomplete."""
     product = msrc_product_name(os_facts)
     ubr = _int(os_facts.get("ubr"))
     version = str(os_facts.get("version") or "").strip()
@@ -183,11 +141,6 @@ def windows_host(os_facts: dict[str, Any]) -> WindowsHost | None:
     ids = raw if isinstance(raw, list) else [raw]
     hotfixes = frozenset(d for kb in ids if (d := re.sub(r"\D", "", str(kb))))
     return WindowsHost(product, build, hotfixes)
-
-
-# --------------------------------------------------------------------------------------
-# MSRC data
-# --------------------------------------------------------------------------------------
 
 
 def _odata(text: str) -> str:
@@ -201,13 +154,10 @@ def _url(path: str, **params: str) -> str:
 
 
 class MSRCClient:
-    """The two MSRC endpoints the scan needs, on top of :class:`FeedClient`."""
-
     def __init__(self, http: FeedClient) -> None:
         self.http = http
 
     def releases(self) -> list[dict[str, str]]:
-        """Monthly releases (``2026-Nov``...), newest first, with their revision dates."""
         data = self.http.get_json(CVRF_UPDATES_URL)
         releases = [
             {
@@ -231,28 +181,23 @@ class MSRCClient:
         return rows
 
     def affected(self, release: str, product: str) -> list[dict[str, Any]]:
-        """Rows of ``affectedProduct`` for one product in one release (all pages)."""
         flt = f"releaseNumber eq '{_odata(release)}' and product eq '{_odata(product)}'"
         return self._pages(_url("affectedProduct", filter=flt))
 
     def has_product(self, release: str, product: str) -> bool:
-        """One-row probe. The service sends a next link even with ``$top``: not followed."""
         flt = f"releaseNumber eq '{_odata(release)}' and product eq '{_odata(product)}'"
         return bool(self._pages(_url("affectedProduct", filter=flt, top="1"), max_pages=1))
 
     def has_windows_updates(self, release: str) -> bool:
-        """Whether Windows updates are out in ``release`` yet (one-row probe)."""
         flt = f"releaseNumber eq '{_odata(release)}' and contains(product,'{SERVER_PROBE}')"
         return bool(self._pages(_url("affectedProduct", filter=flt, top="1"), max_pages=1))
 
     def affected_containing(self, release: str, tokens: Sequence[str]) -> list[dict]:
-        """Rows whose product name contains every token (case-sensitive service side)."""
         parts = [f"releaseNumber eq '{_odata(release)}'"]
         parts += [f"contains(product,'{_odata(token)}')" for token in tokens]
         return self._pages(_url("affectedProduct", filter=" and ".join(parts)))
 
     def details(self, cves: Sequence[str]) -> list[dict[str, Any]]:
-        """Title and component tag of each CVE, in batches."""
         rows: list[dict[str, Any]] = []
         for start in range(0, len(cves), DETAIL_BATCH):
             chunk = cves[start : start + DETAIL_BATCH]
@@ -262,7 +207,6 @@ class MSRCClient:
 
 
 def slim_row(row: dict[str, Any]) -> dict[str, Any]:
-    """Keep what the scan reads from an ``affectedProduct`` row (they are ~2 KB each)."""
     kbs = []
     for kb in row.get("kbArticles") or []:
         if not isinstance(kb, dict):
@@ -290,7 +234,6 @@ def slim_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _regular_fixes(row: dict[str, Any]) -> list[tuple[tuple[int, int, int, int], str]]:
-    """``(build, kb)`` of the regular (non-hotpatch) security updates fixing ``row``."""
     fixes = []
     for kb in row["kbs"]:
         build = parse_build(kb["build"])
@@ -300,7 +243,6 @@ def _regular_fixes(row: dict[str, Any]) -> list[tuple[tuple[int, int, int, int],
 
 
 def row_status(row: dict[str, Any], host: WindowsHost) -> str:
-    """``fixed``, ``missing`` or ``unknown`` (no build to compare, KB not installed)."""
     if any(kb["kb"] and kb["kb"] in host.hotfixes for kb in row["kbs"]):
         return FIXED
     fixes = _regular_fixes(row)
@@ -310,7 +252,6 @@ def row_status(row: dict[str, Any], host: WindowsHost) -> str:
 
 
 def component(title: str, tag: str, impact: str) -> str:
-    """``Windows SMB Server Remote Code Execution Vulnerability`` -> ``Windows SMB Server``."""
     title = title.strip()
     stripped = _IMPACT_SUFFIX.sub("", title).strip()
     if title and stripped != title:
@@ -320,13 +261,8 @@ def component(title: str, tag: str, impact: str) -> str:
     return f"Windows ({impact})" if impact else "Windows"
 
 
-# --------------------------------------------------------------------------------------
-# Scan
-# --------------------------------------------------------------------------------------
-
-
 class _Unavailable(Exception):
-    """Data needed for the scan is neither cached nor fetchable."""
+    pass
 
 
 @dataclass
@@ -361,12 +297,10 @@ def _releases(ctx: _Context) -> list[dict[str, str]]:
 
 
 def _product_tokens(candidate: str) -> list[str]:
-    """Case-stable parts of a product name (MSRC has spelled ``Version`` in both cases)."""
     return [p for p in re.split(r"\s+version\s+", candidate, flags=re.IGNORECASE) if p]
 
 
 def _resolve_product(ctx: _Context, candidate: str, releases: list[dict[str, str]]) -> str | None:
-    """MSRC's exact spelling of ``candidate`` (cached), or ``None`` if it is not listed."""
     key = candidate.lower()
     cached = ctx.cache.get_feed(PRODUCT_FEED, key)
     if cached is not None and (ctx.offline or ctx.cache.fresh(cached[1], PRODUCT_TTL)):
@@ -380,7 +314,7 @@ def _resolve_product(ctx: _Context, candidate: str, releases: list[dict[str, str
         try:
             if msrc.has_product(release["id"], candidate):
                 names = [candidate]
-            else:  # MSRC's spelling differs in case (``Windows 11 version 26H1 ...``)
+            else:
                 rows = msrc.affected_containing(release["id"], _product_tokens(candidate))
                 names = sorted({str(r.get("product") or "") for r in rows})
         except (httpx.HTTPError, ValueError, AttributeError) as exc:
@@ -393,7 +327,6 @@ def _resolve_product(ctx: _Context, candidate: str, releases: list[dict[str, str
 
 
 def _rows(ctx: _Context, product: str, release: dict[str, str]) -> list[dict[str, Any]]:
-    """Slim rows for one product and release; reused until MSRC revises the release."""
     key = f"{product.lower()}|{release['id']}"
     cached = ctx.cache.get_feed(ROWS_FEED, key)
     if cached is not None and cached[0].get("current") == release["current"]:
@@ -420,7 +353,6 @@ def _rows(ctx: _Context, product: str, release: dict[str, str]) -> list[dict[str
 
 
 def _windows_out(ctx: _Context, release: dict[str, str]) -> bool | None:
-    """Whether ``release`` has Windows updates yet (cached per revision; None: unknown)."""
     cached = ctx.cache.get_feed(WINDOWS_FEED, release["id"])
     if cached is not None and cached[0].get("current") == release["current"]:
         return bool(cached[0]["out"])
@@ -438,11 +370,6 @@ def _windows_out(ctx: _Context, release: dict[str, str]) -> bool | None:
 
 
 def _still_supported(ctx: _Context, newer: list[dict[str, str]]) -> tuple[bool | None, str | None]:
-    """Is the product still updated? ``newer``: releases after its newest one.
-
-    A newer release counts against it only once that month's Windows updates are out:
-    early in a month MSRC's release exists but holds no Windows updates yet.
-    """
     unknown = False
     for release in newer:
         out = _windows_out(ctx, release)
@@ -453,7 +380,6 @@ def _still_supported(ctx: _Context, newer: list[dict[str, str]]) -> tuple[bool |
 
 
 def _details(ctx: _Context, cves: list[str]) -> dict[str, dict[str, str]]:
-    """``{cve: {"title", "tag"}}`` from cache, then the MSRC vulnerability endpoint."""
     cached = ctx.cache.get_feeds(DETAIL_FEED, cves)
     details = {cve: entry[0] for cve, entry in cached.items()}
     msrc = ctx.online()
@@ -483,7 +409,7 @@ def _vulnerability(row: dict[str, Any], detail: dict[str, str], exploited: bool)
     severity = MSRC_SEVERITY.get(row["severity"].strip().lower())
     score = row["score"]
     if severity is not None:
-        label, source, numeric = severity, "vendor", None  # number follows the label
+        label, source, numeric = severity, "vendor", None
     elif score is not None and score > 0:
         label, source, numeric = score_to_severity(score), "cvss", score
     else:
@@ -506,7 +432,6 @@ def _vulnerability(row: dict[str, Any], detail: dict[str, str], exploited: bool)
 
 
 def _latest_update(rows: list[dict[str, Any]]) -> tuple[tuple[int, int, int, int], str] | None:
-    """The newest regular security update listed in a release (its cumulative update)."""
     fixes = [fix for row in rows for fix in _regular_fixes(row)]
     return max(fixes) if fixes else None
 
@@ -519,7 +444,6 @@ def scan_windows(
     offline: bool = False,
     max_months: int = MAX_MONTHS,
 ) -> CVEScanResult:
-    """Find the Windows CVEs this build does not fix yet (never raises on network errors)."""
     label = f"MSRC:{host.product}"
     result = CVEScanResult(
         ecosystem=label,
@@ -571,15 +495,15 @@ def _walk(
     missing: dict[str, dict[str, Any]] = {}
     fixed_later: set[str] = set()
     newest: dict[str, str] | None = None
-    newest_compared = False  # a row of the newest release had a build or KB to compare
+    newest_compared = False
     dropped_in: str | None = None
     for index, release in enumerate(releases[:max_months]):
         rows = _rows(ctx, product, release)
         patch.checked_releases.append(release["id"])
         if not rows:
             if newest is None:
-                continue  # nothing published for this product this month (yet)
-            break  # the product did not exist before this release
+                continue
+            break
         if newest is None:
             newest = release
             patch.supported, dropped_in = _still_supported(ctx, releases[:index])
@@ -601,7 +525,7 @@ def _walk(
                 if row["cve"] not in fixed_later and row["cve"] not in missing:
                     missing[row["cve"]] = {**row, "release": release["id"]}
         if not month_missing:
-            break  # this month's cumulative update is installed: older ones are too
+            break
     else:
         if missing and len(releases) > max_months:
             result.notes.append(
@@ -626,8 +550,6 @@ def _walk(
         f"KB{kb} ({release}, build {_build_text(build)})"
         for kb, (build, release) in sorted(updates.items(), key=lambda i: i[1][0], reverse=True)
     ]
-    # "Up to date" needs at least one comparison in the newest release, not only rows
-    # whose fix could not be compared (no build listed, KB not installed).
     patch.determined = newest_compared
     if not rows:
         return

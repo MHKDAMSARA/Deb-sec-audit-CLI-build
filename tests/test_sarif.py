@@ -1,5 +1,3 @@
-"""SARIF v2.1.0 export: structure, GitHub Code Scanning constraints and determinism."""
-
 from __future__ import annotations
 
 import json
@@ -34,7 +32,6 @@ LEVELS = {"none", "note", "warning", "error"}
 
 
 def assert_valid_sarif(doc: dict[str, Any]) -> None:
-    """Check the SARIF 2.1.0 / GitHub Code Scanning requirements this tool relies on."""
     assert doc["version"] == SARIF_VERSION
     assert doc["$schema"].endswith("sarif-2.1.0.json")
     assert len(doc["runs"]) == 1
@@ -73,7 +70,7 @@ def assert_valid_sarif(doc: dict[str, Any]) -> None:
         assert len(fingerprint) == 64
         fingerprints.add((result["ruleId"], fingerprint))
     assert len(fingerprints) == len(run["results"]), "fingerprints must be unique per rule"
-    json.dumps(doc)  # serialisable
+    json.dumps(doc)
 
 
 def sample_scan() -> tuple[HardeningReport, CVEScanResult]:
@@ -200,7 +197,6 @@ def test_sarif_document_is_valid() -> None:
     doc = build()
     assert_valid_sarif(doc)
     run = doc["runs"][0]
-    # 5 failed controls (SUID expands to 2) + 3 advisory/package pairs; PASS/SKIP excluded
     assert len(run["results"]) == 6 + 3
     assert not results_for(doc, "ssh.PermitRootLogin")
     assert not results_for(doc, "apparmor.enforce")
@@ -234,7 +230,7 @@ def test_vulnerability_results_carry_effective_risk() -> None:
         if r["properties"]["package"] == "openssh-server"
     ]
     props = result["properties"]
-    assert props["effectiveRisk"] == "CRITICAL"  # public + unsandboxed
+    assert props["effectiveRisk"] == "CRITICAL"
     assert props["multipliers"] == {"W_net": 1.3, "W_sand": 1.25, "W_kern": 1.15}
     assert props["effectiveScore"] == 10.0
     assert props["sourcePackage"] == "openssh"
@@ -243,7 +239,7 @@ def test_vulnerability_results_carry_effective_risk() -> None:
     assert logical["fullyQualifiedName"] == "Ubuntu:22.04:LTS/openssh-server@1:8.9p1-3ubuntu0.6"
     rules = {r["id"]: r for r in doc["runs"][0]["tool"]["driver"]["rules"]}
     advisory = rules["UBUNTU-CVE-2024-0001"]
-    assert advisory["properties"]["security-severity"] == "5.5"  # distro label midpoint
+    assert advisory["properties"]["security-severity"] == "5.5"
     assert advisory["properties"]["cvssV3BaseScore"] == 9.8
     assert advisory["helpUri"] == "https://osv.dev/vulnerability/UBUNTU-CVE-2024-0001"
     assert rules["sysctl.kernel.randomize_va_space"]["properties"]["security-severity"] == "8.0"
@@ -273,7 +269,7 @@ def test_to_uri_normalises_host_paths() -> None:
 def test_cli_writes_valid_sarif(tmp_path: Path, monkeypatch) -> None:
     import deb_sec_audit.cli as cli_module
 
-    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")  # Linux path everywhere
+    monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     out = tmp_path / "report.sarif"
     result = CliRunner().invoke(
         app,

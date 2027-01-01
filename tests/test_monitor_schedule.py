@@ -1,5 +1,3 @@
-"""Scheduled monitoring, the schedule installers and the policy/HTML CLI options."""
-
 from __future__ import annotations
 
 import json
@@ -35,7 +33,7 @@ from deb_sec_audit.schedule import (
 )
 from deb_sec_audit.windows_cve import scan_windows
 
-STATE = "/var/lib/deb sec audit"  # a space, so quoting is exercised
+STATE = "/var/lib/deb sec audit"
 ARGV = monitor_command(["/opt/venv/bin/python", "-m", "deb_sec_audit"], STATE, "/etc/dsa/org.toml")
 
 
@@ -52,11 +50,6 @@ def summary(**values: Any) -> RunSummary:
     }
     base.update(values)
     return RunSummary(**base)
-
-
-# --------------------------------------------------------------------------------------
-# record_run, rotation and the OS log
-# --------------------------------------------------------------------------------------
 
 
 def make_report(stamp: str, score: float = 90.0) -> dict[str, Any]:
@@ -135,7 +128,7 @@ def test_rotation_keeps_the_newest_runs(tmp_path: Path) -> None:
         )
     stamps = sorted({p.name.split(".")[0] for p in (state / "reports").iterdir()})
     assert stamps == ["20261204T030000Z", "20261205T030000Z"]
-    assert len((state / "history.jsonl").read_text("utf-8").splitlines()) == 5  # history stays
+    assert len((state / "history.jsonl").read_text("utf-8").splitlines()) == 5
     assert rotate(state / "reports", 1) == ["20261204T030000Z"]
 
 
@@ -154,7 +147,7 @@ def test_rotation_deletes_only_the_files_of_old_runs(tmp_path: Path) -> None:
         (reports / name).write_text("x", encoding="utf-8")
     outside = tmp_path / "precious.html"
     outside.write_text("keep", encoding="utf-8")
-    if sys.platform != "win32":  # creating symbolic links needs a privilege on Windows
+    if sys.platform != "win32":
         (reports / "20261201T030000Z.html").symlink_to(outside)
     assert rotate(reports, 1) == ["20261201T030000Z"]
     left = sorted(p.name for p in reports.iterdir() if p.name != "20261201T030000Z.html")
@@ -163,7 +156,6 @@ def test_rotation_deletes_only_the_files_of_old_runs(tmp_path: Path) -> None:
 
 
 def _directory_link(link: Path, target: Path) -> None:
-    """A junction on Windows (no privilege needed), a symbolic link elsewhere."""
     if sys.platform == "win32":
         made = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False
@@ -200,11 +192,6 @@ def test_os_log_commands_and_failures() -> None:
     assert "not available" in (log_to_os(summary(), "linux", FakeRunner({})) or "")
 
 
-# --------------------------------------------------------------------------------------
-# Schedule installers
-# --------------------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("text", "expected"), [("03:00", (3, 0)), ("7:05", (7, 5)), ("23:59", (23, 59))]
 )
@@ -229,7 +216,7 @@ def test_linux_installer_has_service_timer_and_quoting() -> None:
     ) in script
     assert "STATE_DIR='/var/lib/deb sec audit'" in script
     assert "DRY-RUN mode" in script and "systemctl enable --now" in script
-    assert "$(cat <<" not in script  # bash 3.2 safe
+    assert "$(cat <<" not in script
 
 
 def test_macos_installer_is_a_launchd_plist() -> None:
@@ -249,11 +236,11 @@ def test_windows_installer_and_argument_quoting() -> None:
     name, script = generate("windows", argv, "03:00", r"C:\ProgramData\deb-sec-audit\monitor")
     assert name == "install-schedule.ps1"
     assert r"$Execute = 'C:\Program Files\Python\python.exe'" in script
-    assert "--policy C:\\Policies\\org''s.toml" in script  # PowerShell doubles the quote
+    assert "--policy C:\\Policies\\org''s.toml" in script
     assert "-UserId 'SYSTEM'" in script and "New-ScheduledTaskTrigger -Daily -At $At" in script
     assert "function Protect-Folder" in script and "Protect-Folder $StateDir" in script
     assert "Protect-Folder (Join-Path $StateDir 'reports')" in script
-    assert "WARNING: could not restrict" not in script  # a folder left open is an error
+    assert "WARNING: could not restrict" not in script
     remediate = generate_powershell_script([])
     assert "Protect-Folder ($ProgramData + '\\deb-sec-audit\\backups')" in remediate
     assert "Protect-Folder $BackupDir" in remediate
@@ -379,12 +366,11 @@ def test_private_folders_are_locked_and_links_refused(tmp_path: Path) -> None:
     try:
         assert done.returncode == 0 and "protected" in done.stdout, done.stdout + done.stderr
         assert _access_sids(folder) == "True S-1-5-18,S-1-5-32-544"
-    finally:  # let this (possibly not elevated) user delete the test folder again
+    finally:
         subprocess.run(
             ["icacls", str(folder), "/reset"], capture_output=True, check=False, timeout=60
         )
 
-    # Entries already on the folder itself (OWNER RIGHTS, Users) are removed too.
     crowded = tmp_path / "crowded"
     crowded.mkdir()
     subprocess.run(
@@ -407,16 +393,11 @@ def test_private_folders_are_locked_and_links_refused(tmp_path: Path) -> None:
     _directory_link(tmp_path / "junction", target)
     refused = _protect(tmp_path / "junction", tmp_path)
     assert refused.returncode == 1 and "link or junction" in refused.stdout
-    assert _access_sids(target) == before  # nothing was changed through the link
+    assert _access_sids(target) == before
 
     (tmp_path / "file").write_text("x", encoding="utf-8")
     not_a_folder = _protect(tmp_path / "file", tmp_path)
     assert not_a_folder.returncode == 1 and "not a folder" in not_a_folder.stdout
-
-
-# --------------------------------------------------------------------------------------
-# CLI: init-policy, scan --policy --html-out, monitor, schedule
-# --------------------------------------------------------------------------------------
 
 
 def windows_cli(monkeypatch: pytest.MonkeyPatch, report_factory: Any = None) -> None:
@@ -467,7 +448,7 @@ def test_scan_with_policy_and_html(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert "CVE-2026-0302" not in payload["cve"]["exploited_cves"]
     assert payload["generated_at"].endswith("+00:00")
     page = html.read_text(encoding="utf-8")
-    assert "Security audit report:" in page and "CVE-2026-0302" in page  # listed as waived
+    assert "Security audit report:" in page and "CVE-2026-0302" in page
     assert any("HTML report written" in n for n in payload["notes"])
 
 
@@ -499,14 +480,14 @@ def test_monitor_command_records_runs(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert first.exit_code == 0, first.output
     assert "baseline created" in first.output
     second = runner.invoke(app, ["monitor", "--state-dir", str(state), "--fail-on-critical"])
-    assert second.exit_code == 2  # the fake advisories include an exploited CVE
+    assert second.exit_code == 2
     assert "no drift" in second.output
     assert [s.baseline_created for s in logged] == [True, False]
     assert (state / "latest.html").is_file() and (state / "baseline.json").is_file()
 
     def drifted(**kw: Any) -> HardeningReport:
         changed = test_windows.failing_report()
-        changed.checks = changed.checks[1:]  # a control disappeared
+        changed.checks = changed.checks[1:]
         return changed
 
     windows_cli(monkeypatch, drifted)
@@ -551,7 +532,7 @@ def test_schedule_passes_offline_and_skip_cve_to_the_job(
     assert result.exit_code == 0, result.output
     assert '"--offline" "--skip-cve"' in out.read_text(encoding="utf-8")
     lines = result.output.splitlines()
-    assert f"  review:  bash {shlex.quote(out.as_posix())}" in lines  # the dry-run needs no root
+    assert f"  review:  bash {shlex.quote(out.as_posix())}" in lines
     assert f"  install: sudo bash {shlex.quote(out.as_posix())} --apply" in lines
 
 
@@ -561,7 +542,6 @@ def test_schedule_prints_commands_that_can_be_pasted(
 ) -> None:
     monkeypatch.setattr(cli_module, "current_system", lambda: system)
     out = tmp_path / "Sec Reports (x86)" / ("inst.ps1" if system == "windows" else "inst.sh")
-    # A narrow terminal must not break the commands over two lines.
     result = CliRunner().invoke(app, ["schedule", "--out", str(out)], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
     assert out.is_file()
@@ -579,10 +559,8 @@ def test_printed_commands_are_quoted_for_the_shell() -> None:
     command = cli_module._command_line
     plain = r"C:\Tools\install-schedule.ps1"
     assert command("windows", "powershell", "-File", plain) == f"powershell -File {plain}"
-    spaced = r"C:\Sec Reports (x86)\a&b\inst.ps1"  # spaces, brackets and & need quotes
+    spaced = r"C:\Sec Reports (x86)\a&b\inst.ps1"
     assert command("windows", "-File", spaced) == f'-File "{spaced}"'
-    # Inside "..." PowerShell expands $ and reads ` and curly double quotes, so each of
-    # them gets a backtick; the double quotes keep & as text in cmd.
     assert command("windows", r"C:\Users\me\$new\i.ps1") == r'"C:\Users\me\`$new\i.ps1"'
     assert command("windows", r"C:\a`b\i.ps1") == r'"C:\a``b\i.ps1"'
     assert command("windows", r"C:\Tom & Jerry $5\i.ps1") == r'"C:\Tom & Jerry `$5\i.ps1"'
@@ -602,7 +580,7 @@ def test_windows_commands_keep_a_dollar_sign_in_a_path(
     out = tmp_path / "$new" / "inst.ps1"
     result = CliRunner().invoke(app, ["schedule", "--out", str(out)], env={"COLUMNS": "40"})
     assert result.exit_code == 0, result.output
-    shown = str(out).replace("$", "`$")  # PowerShell's escape inside double quotes
+    shown = str(out).replace("$", "`$")
     review = f'powershell -NoProfile -ExecutionPolicy Bypass -File "{shown}"'
     assert f"  review:  {review}" in result.output.splitlines()
     assert f"  install: {review} -Apply" in result.output.splitlines()
@@ -620,10 +598,10 @@ def test_printed_paths_do_not_start_with_an_option_sign(
     result = runner.invoke(app, ["schedule", f"--out={name}"])
     assert result.exit_code == 0, result.output
     assert (tmp_path / name).is_file()
-    if system == "windows":  # the full path: -Apply runs in an elevated PowerShell
+    if system == "windows":
         shown = cli_module._command_line(system, os.path.abspath(name))
         review = f"powershell -NoProfile -ExecutionPolicy Bypass -File {shown}"
-    else:  # bash reads "-x.sh" and "+x.sh" as options
+    else:
         review = f"bash ./{name}"
     assert f"  review:  {review}" in result.output.splitlines()
     policy = runner.invoke(app, ["init-policy", "--", f"{lead}p.toml"])
@@ -653,7 +631,6 @@ def test_commands_for_another_computer_use_its_path_syntax(
 def test_windows_installer_path_must_not_have_brackets(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # powershell -File reads [ ] as wildcards: "Project [2024]" can run "Project 2".
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
     runner = CliRunner()
     out = tmp_path / "Project [2024]" / "install-schedule.ps1"
@@ -661,15 +638,13 @@ def test_windows_installer_path_must_not_have_brackets(
     assert result.exit_code == 3, result.output
     assert "wildcards" in " ".join(result.output.split())
     assert not out.parent.exists()
-    folder = tmp_path / "Audit [2026]"  # the current folder is part of the path too
+    folder = tmp_path / "Audit [2026]"
     folder.mkdir()
     monkeypatch.chdir(folder)
     assert runner.invoke(app, ["schedule"]).exit_code == 3
     assert not (folder / "install-schedule.ps1").exists()
-    # An installer written for another computer is not run from this path.
     monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     assert runner.invoke(app, ["schedule", "--for", "windows"]).exit_code == 0
-    # ... but the path it shows for that computer must not have them either.
     shown = Path("Project [2024]") / "install-schedule.ps1"
     result = runner.invoke(app, ["schedule", "--for", "windows", "--out", str(shown)])
     assert result.exit_code == 3, result.output
@@ -679,8 +654,6 @@ def test_windows_installer_path_must_not_have_brackets(
 def test_windows_installer_path_must_not_have_a_cmd_variable(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # cmd expands %NAME% even inside double quotes, so the pasted command could name
-    # another script; a single % is kept as it is.
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
     runner = CliRunner()
     out = tmp_path / "Backup %DATE%" / "install-schedule.ps1"
@@ -737,7 +710,7 @@ def test_schedule_says_when_the_installer_name_is_a_folder(
 ) -> None:
     monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "install-schedule.sh").mkdir()  # the default name
+    (tmp_path / "install-schedule.sh").mkdir()
     for args in (["schedule"], ["schedule", "--force"]):
         result = CliRunner().invoke(app, args)
         assert result.exit_code == 3, result.output
@@ -780,7 +753,7 @@ def test_schedule_does_not_replace_an_existing_file(
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
     assert runner.invoke(app, ["schedule"]).exit_code == 0
-    installer = tmp_path / "install-schedule.ps1"  # the default name
+    installer = tmp_path / "install-schedule.ps1"
     installer.write_text("# reviewed and edited\n", encoding="utf-8")
     again = runner.invoke(app, ["schedule", "--time", "04:00"])
     assert again.exit_code == 3, again.output
@@ -843,13 +816,8 @@ def test_monitor_state_directory_is_private(tmp_path: Path) -> None:
     state = tmp_path / "new-state"
     record_run(state, make_report("2026-12-01T03:00:00+00:00"), snapshot(), SARIF, "x")
     if sys.platform != "win32":
-        assert state.stat().st_mode & 0o007 == 0  # nothing for "other" users
+        assert state.stat().st_mode & 0o007 == 0
     assert (state / "baseline.json").is_file()
-
-
-# --------------------------------------------------------------------------------------
-# 1.0.3: paths that the printed commands and the scheduled job can use
-# --------------------------------------------------------------------------------------
 
 
 def test_only_a_variable_name_between_percent_signs_counts_as_a_cmd_variable() -> None:
@@ -883,8 +851,6 @@ def test_windows_installer_path_may_have_two_separate_percent_signs(
 
 
 def test_powershell_literals_keep_curly_single_quotes_as_text() -> None:
-    # PowerShell also ends a single-quoted string at U+2018 to U+201B; doubled, each
-    # one is read as that one character.
     assert quote("Bob's") == "'Bob''s'"
     assert quote("Bob\u2019s \u2018x\u2019 \u201a\u201b") == (
         "'Bob\u2019\u2019s \u2018\u2018x\u2019\u2019 \u201a\u201a\u201b\u201b'"
@@ -934,7 +900,6 @@ def test_windows_installer_with_curly_quotes_parses_and_dry_runs(tmp_path: Path)
     )
     assert dry.returncode == 0, dry.stdout + dry.stderr
     assert "DRY-RUN mode" in dry.stdout
-    # The text after the quote stays inside the string: it is shown, never run.
     assert "INJECTED" in dry.stdout and "\nINJECTED" not in dry.stdout
 
 
@@ -942,7 +907,6 @@ def test_windows_installer_with_curly_quotes_parses_and_dry_runs(tmp_path: Path)
 def test_a_relative_state_dir_becomes_a_full_path_for_the_job(
     system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The job starts in / or System32, but the installer protects the folder it names.
     monkeypatch.setattr(cli_module, "current_system", lambda: system)
     monkeypatch.chdir(tmp_path)
     name = "inst.ps1" if system == "windows" else "inst.sh"
@@ -1022,8 +986,6 @@ def test_full_paths_for_another_computer_are_kept(
 def test_a_full_policy_path_for_another_computer_is_kept(
     target: str, policy: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Made on Windows for Linux, the path must keep its / (not become \etc\dsa\...).
-    # The file is on the other computer, so this one does not try to read it.
     here_is = "linux" if target == "windows" else "windows"
     monkeypatch.setattr(cli_module, "current_system", lambda: here_is)
     monkeypatch.chdir(tmp_path)
@@ -1052,8 +1014,6 @@ def test_a_broken_policy_on_this_computer_is_not_scheduled(
 def test_task_scheduler_variables_are_refused_in_the_job(
     here: bool, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Task Scheduler expands %NAME% in the task's program and arguments, but the
-    # installer protects the folder as written: they would be different folders.
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows" if here else "linux")
     monkeypatch.chdir(tmp_path)
     runner = CliRunner()
@@ -1064,7 +1024,6 @@ def test_task_scheduler_variables_are_refused_in_the_job(
     assert result.exit_code == 3, result.output
     assert "Task Scheduler reads %NAME%" in " ".join(result.output.split())
     assert not (tmp_path / "inst.ps1").exists()
-    # systemd gets %% for a %, so a Linux job keeps the text as it is.
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
     result = runner.invoke(
         app, ["schedule", "--for", "linux", "--state-dir", "/srv/%DATE%", "--out", "i.sh"]
@@ -1088,7 +1047,6 @@ def test_the_python_of_a_windows_job_must_not_have_a_task_scheduler_variable(
 def test_job_paths_with_a_line_break_are_refused(
     system: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # A line break in a systemd unit starts a new directive.
     monkeypatch.setattr(cli_module, "current_system", lambda: system)
     monkeypatch.chdir(tmp_path)
     name = "inst.ps1" if system == "windows" else "inst.sh"
@@ -1105,7 +1063,6 @@ def test_job_paths_with_a_line_break_are_refused(
 def test_installer_paths_with_a_control_character_are_refused(
     system: str, name: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # The terminal drops a carriage return, so the printed command would name another file.
     here_is = "windows" if system == "linux" else "linux"
     monkeypatch.setattr(cli_module, "current_system", lambda: here_is)
     monkeypatch.chdir(tmp_path)
@@ -1119,7 +1076,6 @@ def test_installer_paths_with_a_control_character_are_refused(
 def test_a_quoted_windows_path_must_not_end_in_a_backslash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # "my dir\" -Apply: Windows reads \" as text, so -Apply would become part of the path.
     monkeypatch.setattr(cli_module, "current_system", lambda: "linux")
     monkeypatch.chdir(tmp_path)
     result = CliRunner().invoke(app, ["schedule", "--for", "windows", "--out", "my dir\\"])
@@ -1148,7 +1104,6 @@ def test_init_policy_says_when_its_command_is_for_powershell(
 def test_schedule_refuses_a_cygwin_or_msys_python(
     platform: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Task Scheduler cannot run its POSIX paths, such as /usr/bin/python3.exe.
     monkeypatch.setattr(cli_module, "current_system", lambda: "windows")
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli_module.sys, "platform", platform)

@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.0.5] - 2027-01-01
+
+A maintenance release. The tool works as in 1.0.4: the same checks, reports, fix
+scripts and command help.
+
+### Changed
+
+- The source code and the tests no longer carry comments or docstrings. The help text
+  of each command is now set where the command is defined, and `--help` prints the same
+  text as before.
+
+### Fixed
+
+- The scan summary no longer relies on an `assert` to check that the Windows or macOS
+  patch level is there. Python drops `assert` when it runs with `-O`; the check is now an
+  ordinary one.
+
+### Tests
+
+- A security review of the whole code (subprocess calls, SQL, generated scripts, HTML
+  escaping, file writes and links) found no other problems. The 583 tests pass.
+
+### Check the download
+
+The release files are built from the tagged commit by the release workflow on GitHub's
+runners. In the folder with the downloaded files:
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS     # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+gh attestation verify deb_sec_audit-1.0.5-py3-none-any.whl --repo MHKDAMSARA/Deb-sec-audit-CLI-build
+```
+
+Installation and use, including Windows: see the
+[README](https://github.com/MHKDAMSARA/Deb-sec-audit-CLI-build#installation).
+
 ## [1.0.4] - 2026-12-26
 
 A bug-fix release. Code reviews of the 1.0.3 changes and of these fixes found the
